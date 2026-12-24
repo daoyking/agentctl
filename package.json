@@ -1,0 +1,28 @@
+{
+  "name": "agentctl",
+  "version": "0.1.0",
+  "description": "Local Agent Control Plane - registry, discovery, routing and dispatch for local agents",
+  "type": "module",
+  "bin": {
+    "agentctl": "./dist/cli/index.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && chmod +x dist/cli/index.js",
+    "clean": "rm -rf dist",
+    "dev": "node --import tsx src/cli/index.ts",
+    "test": "npm run build && node --import tsx --test test/*.test.ts",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "commander": "^12.1.0",
+    "yaml": "^2.6.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  }
+}

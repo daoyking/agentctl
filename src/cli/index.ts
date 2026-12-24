@@ -1,0 +1,706 @@
+#!/usr/bin/env node
+import { existsSync, readFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { Command } from 'commander';
+import YAML from 'yaml';
+import { getAdapter } from '../adapters/index.js';
+import {
+  CAPABILITY_VOCAB,
+  DB_PATH,
+  DEFAULT_TIMEOUT_MS,
+  RUNS_DIR,
+} from '../core/config.js';
+import { discoverConfig, discoverLsh, discoverPath, discoverPorts, runDiscovery } from '../core/discovery.js';
+import { Registry } from '../core/registry.js';
+import { routeTask } from '../core/router.js';
+import { Scheduler } from '../core/scheduler.js';
+import { Trace } from '../core/trace.js';
+import type { AgentRecord, RouteDecision, TaskSpec } from '../core/types.js';
+import { emit, shorten, table } from './format.js';
+import { loadTaskSpec, type TaskOverrides } from './spec.js';
+
+const EXIT = {
+  OK: 0,
+  ERROR: 1,
+  USAGE: 2,
+  NO_AGENT: 3,
+  NEED_CONFIRM: 4,
+  TIMEOUT: 5,
+  CANCELLED: 6,
+  UPSTREAM: 7,
+} as const;
+
+const program = new Command();
+let registry: Registry;
+let scheduler: Scheduler;
+let trace: Trace;
+let jsonMode = false;
+
+function collect(value: string, previous: string[]): string[] {
+  return [...previous, value];
+}
+
+function parseArgsOption(raw?: string): string[] | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('[')) {
+    const parsed = JSON.parse(trimmed);
+    if (!Array.isArray(parsed)) throw new Error('--args must be a JSON array or comma-separated string');
+    return parsed.map(String);
+  }
+  return trimmed ? trimmed.split(',').map((s) => s.trim()) : [];
+}
+
+function resolveRunId(id: string): { runId: string; taskId?: string } {
+  if (id.startsWith('run_')) return { runId: id };
+  const runs = registry.listRunsByTask(id);
+  if (runs.length) return { runId: runs[runs.length - 1].id, taskId: id };
+  throw new Error(`unknown task or run id: ${id}`);
+}
+
+function formatAgentRow(a: AgentRecord): string[] {
+  return [
+    a.id,
+    a.adapter,
+    a.health,
+    a.enabled ? 'yes' : 'no',
+    a.costTier,
+    String(a.memEstimateMb || '-'),
+    a.capabilities.slice(0, 3).join(',') || '-',
+  ];
+}
+
+function printDecision(decision: RouteDecision): void {
+  const ranking = decision.ranked.filter((c) => !c.excluded);
+  const excluded = decision.ranked.filter((c) => c.excluded);
+  console.log(`Task: ${decision.title}`);
+  console.log(
+    `Required: ${decision.requiredCapabilities.join(', ') || 'any'} | Budget: ${
+      decision.maxBudgetMb !== undefined ? `${decision.maxBudgetMb}MB` : 'unbounded'
+    } | Side effects: see spec`
+  );
+  console.log('');
+  if (ranking.length) {
+    console.log(
+      table(
+        ['RANK', 'AGENT', 'ADAPTER', 'SCORE', 'REASON'],
+        ranking.map((c, i) => [
+          String(i + 1),
+          c.agent.id,
+          c.agent.adapter,
+          c.score.total.toFixed(1),
+          shorten(c.reasons.join(' · '), 90),
+        ])
+      )
+    );
+  } else {
+    console.log('No eligible agent.');
+  }
+  if (excluded.length) {
+    console.log('');
+    console.log('EXCLUDED');
+    for (const c of excluded) console.log(`  ${c.agent.id.padEnd(22)} ${c.excludeReason}`);
+  }
+}
+
+interface ExecuteOutcome {
+  taskId: string;
+  runId: string;
+  agentId: string;
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  artifacts: string[];
+  logPath: string;
+  error?: string;
+}
+
+async function executeTask(spec: TaskSpec, overrides: TaskOverrides = {}): Promise<ExecuteOutcome> {
+  const decision = routeTask(registry.list(), spec, { load: scheduler.loadRatio });
+
+  let agent: AgentRecord | undefined;
+  if (overrides.agent) {
+    agent = registry.get(overrides.agent) || undefined;
+    if (!agent) throw new Error(`agent not found: ${overrides.agent}`);
+    decision.selectedAgentId = agent.id;
+  } else {
+    agent = registry.get(decision.selectedAgentId || '') || undefined;
+  }
+  if (!agent) throw new Error('no eligible agent found for this task');
+
+  if (spec.sideEffects !== 'none' && !overrides.yes) {
+    const err = new Error(
+      `task has sideEffects=${spec.sideEffects}; pass --yes to confirm execution`
+    ) as Error & { exitCode?: number };
+    err.exitCode = EXIT.NEED_CONFIRM;
+    throw err;
+  }
+
+  const task = registry.createTask(spec, decision, 'routed');
+  const run = registry.createRun(task.id, agent.id);
+  const cwd = spec.constraints?.cwd || process.cwd();
+  const runDir = trace.prepare(run.id, {
+    taskId: task.id,
+    agentId: agent.id,
+    title: spec.title,
+    sideEffects: spec.sideEffects,
+    decision,
+    command: [agent.endpoint, ...(JSON.parse(agent.argsJson) as string[])],
+  });
+  trace.event(run.id, 'run.created', { agentId: agent.id, cwd });
+
+  registry.updateTask(task.id, 'queued', agent.id, decision);
+  const slot = await scheduler.waitForSlot(agent, run.id);
+  registry.updateTask(task.id, 'running', agent.id, decision);
+  trace.event(run.id, 'run.started', { budgetMb: scheduler.budgetMb });
+
+  const ctx = {
+    runId: run.id,
+    agent,
+    input: spec.input.prompt || '',
+    cwd,
+    artifactsDir: join(runDir, 'artifacts'),
+    timeoutMs: spec.constraints?.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    signal: slot.controller.signal,
+    env: {},
+    onLog: (chunk: { stream: 'stdout' | 'stderr' | 'system'; text: string; at: string }) =>
+      trace.appendLog(run.id, chunk),
+  };
+
+  try {
+    const adapter = getAdapter(agent.adapter);
+    const result = await adapter.run(ctx);
+    const collected = trace.collectArtifacts(run.id, cwd, spec.artifacts?.collect || []);
+    const durationMs = new Date(result.endedAt).getTime() - new Date(result.startedAt).getTime();
+    registry.finishRun(run.id, {
+      exitCode: result.exitCode,
+      durationMs,
+      logPath: join(runDir, 'stdout.log'),
+      artifactsDir: join(runDir, 'artifacts'),
+      error: result.error,
+    });
+    registry.updateTask(task.id, result.exitCode === 0 ? 'succeeded' : 'failed', agent.id, decision);
+    trace.writeMeta(run.id, { artifacts: collected, exitCode: result.exitCode });
+    trace.event(run.id, 'run.finished', { exitCode: result.exitCode, artifacts: collected });
+    return {
+      taskId: task.id,
+      runId: run.id,
+      agentId: agent.id,
+      exitCode: result.exitCode,
+      stdout: result.stdout,
+      stderr: result.stderr,
+      artifacts: collected,
+      logPath: join(runDir, 'stdout.log'),
+      error: result.error,
+    };
+  } catch (err) {
+    const message = (err as Error).message;
+    registry.finishRun(run.id, {
+      exitCode: 1,
+      durationMs: 0,
+      logPath: join(runDir, 'stdout.log'),
+      artifactsDir: join(runDir, 'artifacts'),
+      error: message,
+    });
+    registry.updateTask(task.id, 'failed', agent.id, decision);
+    trace.event(run.id, 'run.failed', { error: message });
+    throw err;
+  } finally {
+    scheduler.release(run.id);
+  }
+}
+
+program
+  .name('agentctl')
+  .description('Local Agent Control Plane: discover, route and dispatch local agents')
+  .version('0.1.0')
+  .option('--json', 'emit machine-readable JSON')
+  .option('--data-dir <dir>', 'override data directory')
+  .hook('preAction', (thisCommand) => {
+    const opts = thisCommand.opts();
+    jsonMode = !!opts.json;
+    const dataDir = opts.dataDir ? resolve(opts.dataDir) : undefined;
+    registry = new Registry(dataDir ? join(dataDir, 'registry.db') : DB_PATH);
+    scheduler = new Scheduler();
+    trace = new Trace(dataDir ? join(dataDir, 'runs') : RUNS_DIR);
+  });
+
+program
+  .command('scan')
+  .description('Discover local CLI agents, MCP configs and known HTTP services')
+  .option('--probe', 'actively probe CLI versions and HTTP health')
+  .option('--prune', 'mark stale auto-discovered agents offline')
+  .option('--lsh <path>', 'import LSH probe snapshot read-only')
+  .option('--dry-run', 'show candidates without writing to registry')
+  .action(async (opts) => {
+    if (opts.dryRun) {
+      const [paths, ports] = await Promise.all([discoverPath(!!opts.probe), discoverPorts()]);
+      const candidates = [...paths, ...discoverConfig(), ...ports];
+      emit(
+        candidates,
+        jsonMode,
+        () =>
+          console.log(
+            table(
+              ['ID', 'ADAPTER', 'HEALTH', 'ENDPOINT'],
+              candidates.map((c) => [c.id, c.adapter, c.health || 'unknown', shorten(c.endpoint, 60)])
+            )
+          )
+      );
+      return;
+    }
+    const result = await runDiscovery(registry, {
+      probe: !!opts.probe,
+      prune: !!opts.prune,
+      lshPath: opts.lsh,
+    });
+    emit(
+      result,
+      jsonMode,
+      () => {
+        console.log(
+          `Scan complete: +${result.diff.added.length} added, ~${result.diff.changed.length} changed, =${result.diff.unchanged.length} unchanged`
+        );
+        if (result.diff.added.length) console.log(`  added:    ${result.diff.added.join(', ')}`);
+        if (result.diff.changed.length) console.log(`  changed:  ${result.diff.changed.join(', ')}`);
+        if (result.diff.disabled.length) console.log(`  disabled: ${result.diff.disabled.join(', ')}`);
+        if (result.pruned.length) console.log(`  pruned:   ${result.pruned.join(', ')}`);
+        if (result.lshImported) console.log(`  LSH snapshot imported: ${opts.lsh}`);
+      }
+    );
+  });
+
+program
+  .command('status')
+  .description('Show registry summary or one agent detail')
+  .argument('[agent]', 'agent id')
+  .action((id) => {
+    if (id) {
+      const agent = registry.get(id);
+      if (!agent) {
+        console.error(`agent not found: ${id}`);
+        process.exitCode = EXIT.NO_AGENT;
+        return;
+      }
+      const probes = registry.db
+        .prepare('SELECT checked_at, latency_ms, status, detail_json FROM agent_probes WHERE agent_id = ? ORDER BY checked_at DESC LIMIT 5')
+        .all(id);
+      const runs = registry.listRuns().filter((r) => r.agentId === id).slice(0, 5);
+      emit(
+        { agent, probes, runs },
+        jsonMode,
+        () => {
+          console.log(table(['FIELD', 'VALUE'], Object.entries(agent).map(([k, v]) => [k, String(v)])));
+          console.log('');
+          console.log('Capabilities:', agent.capabilities.join(', ') || '-');
+          console.log('Args:', agent.argsJson);
+          console.log('Recent probes:', probes.length);
+          console.log('Recent runs:', runs.length);
+        }
+      );
+      return;
+    }
+    const agents = registry.list();
+    const counts = agents.reduce<Record<string, number>>((acc, a) => {
+      acc[a.health] = (acc[a.health] || 0) + 1;
+      return acc;
+    }, {});
+    emit(
+      { counts, total: agents.length, budgetMb: scheduler.budgetMb, agents },
+      jsonMode,
+      () => {
+        console.log(
+          `Total ${agents.length} | online ${counts.online || 0} | offline ${counts.offline || 0} | disabled ${counts.disabled || 0} | unknown ${counts.unknown || 0} | degraded ${counts.degraded || 0}`
+        );
+        console.log(`Memory budget: ${scheduler.budgetMb}MB | active: ${scheduler.activeSlots.length}`);
+        console.log('');
+        console.log(
+          table(
+            ['ID', 'ADAPTER', 'HEALTH', 'ENABLED', 'COST', 'MEM_MB', 'CAPABILITIES'],
+            agents.map(formatAgentRow)
+          )
+        );
+      }
+    );
+  });
+
+const agentCmd = program.command('agent').description('Manage registry entries');
+
+agentCmd
+  .command('list')
+  .description('List registered agents')
+  .option('--adapter <kind>', 'filter by adapter')
+  .option('--health <status>', 'filter by health')
+  .option('--capability <cap>', 'filter by capability')
+  .action((opts) => {
+    const agents = registry.list({
+      adapter: opts.adapter,
+      health: opts.health,
+      capability: opts.capability,
+    });
+    emit(
+      agents,
+      jsonMode,
+      () =>
+        console.log(
+          table(
+            ['ID', 'ADAPTER', 'HEALTH', 'ENABLED', 'COST', 'MEM_MB', 'CAPABILITIES'],
+            agents.map(formatAgentRow)
+          )
+        )
+    );
+  });
+
+agentCmd
+  .command('show <id>')
+  .description('Show one agent')
+  .action((id) => {
+    const agent = registry.get(id);
+    if (!agent) {
+      console.error(`agent not found: ${id}`);
+      process.exitCode = EXIT.NO_AGENT;
+      return;
+    }
+    emit(agent, jsonMode, () =>
+      console.log(table(['FIELD', 'VALUE'], Object.entries(agent).map(([k, v]) => [k, String(v)])))
+    );
+  });
+
+agentCmd
+  .command('add <id>')
+  .description('Register a manual agent entry')
+  .requiredOption('--adapter <kind>', 'stdio | http | mcp')
+  .requiredOption('--endpoint <endpoint>', 'command path, base URL or MCP launch command')
+  .option('--display-name <name>')
+  .option('--capability <cap>', 'repeatable capability tag', collect, [])
+  .option('--args <args>', 'JSON array or comma-separated args')
+  .option('--mem <mb>', 'estimated peak memory in MB', Number)
+  .option('--concurrency <n>', 'max concurrent runs', Number)
+  .option('--cost <tier>', 'local | free | paid | unknown')
+  .option('--priority <n>', 'routing priority (lower is preferred)', Number)
+  .option('--notes <text>')
+  .action(async (id, opts) => {
+    const outcome = registry.upsert({
+      id,
+      displayName: opts.displayName,
+      adapter: opts.adapter as AgentRecord['adapter'],
+      source: 'manual',
+      endpoint: opts.endpoint,
+      args: parseArgsOption(opts.args),
+      capabilities: opts.capability,
+      health: 'unknown',
+      memEstimateMb: opts.mem,
+      maxConcurrency: opts.concurrency,
+      costTier: opts.cost as AgentRecord['costTier'] | undefined,
+      priority: opts.priority,
+      notes: opts.notes,
+    });
+    try {
+      const probe = await getAdapter(outcome.agent.adapter).probe(outcome.agent);
+      registry.recordProbe(id, probe.status, probe.latencyMs, probe.detail);
+    } catch (err) {
+      registry.recordProbe(id, 'offline', 0, { reason: (err as Error).message });
+    }
+    const agent = registry.get(id);
+    emit({ action: outcome.action, agent }, jsonMode, () =>
+      console.log(`${outcome.action}: ${id} (${agent?.health})`)
+    );
+  });
+
+agentCmd
+  .command('edit <id>')
+  .description('Edit an agent entry')
+  .option('--endpoint <endpoint>')
+  .option('--args <args>', 'JSON array or comma-separated args')
+  .option('--capability <cap>', 'replace capability list (repeatable)', collect, [])
+  .option('--mem <mb>', 'estimated peak memory in MB', Number)
+  .option('--concurrency <n>', 'max concurrent runs', Number)
+  .option('--cost <tier>')
+  .option('--priority <n>', 'routing priority', Number)
+  .option('--notes <text>')
+  .action((id, opts) => {
+    const existing = registry.get(id);
+    if (!existing) {
+      console.error(`agent not found: ${id}`);
+      process.exitCode = EXIT.NO_AGENT;
+      return;
+    }
+    const args = parseArgsOption(opts.args);
+    const updated = registry.update(id, {
+      endpoint: opts.endpoint ?? existing.endpoint,
+      argsJson: args !== undefined ? JSON.stringify(args) : existing.argsJson,
+      capabilities: opts.capability.length ? opts.capability : existing.capabilities,
+      memEstimateMb: opts.mem ?? existing.memEstimateMb,
+      maxConcurrency: opts.concurrency ?? existing.maxConcurrency,
+      costTier: (opts.cost ?? existing.costTier) as AgentRecord['costTier'],
+      priority: opts.priority ?? existing.priority,
+      notes: opts.notes ?? existing.notes,
+    });
+    emit(updated, jsonMode, () => console.log(`updated: ${id}`));
+  });
+
+for (const [name, enabled] of [['enable', true], ['disable', false]] as const) {
+  agentCmd
+    .command(name)
+    .description(`${enabled ? 'Enable' : 'Disable'} an agent`)
+    .argument('<id>')
+    .action((id) => {
+      const agent = registry.setEnabled(id, enabled);
+      if (!agent) {
+        console.error(`agent not found: ${id}`);
+        process.exitCode = EXIT.NO_AGENT;
+        return;
+      }
+      emit(agent, jsonMode, () => console.log(`${name}d: ${id}`));
+    });
+}
+
+agentCmd
+  .command('remove <id>')
+  .description('Remove an agent from registry')
+  .action((id) => {
+    const ok = registry.remove(id);
+    if (!ok) {
+      console.error(`agent not found: ${id}`);
+      process.exitCode = EXIT.NO_AGENT;
+      return;
+    }
+    emit({ removed: id }, jsonMode, () => console.log(`removed: ${id}`));
+  });
+
+program
+  .command('capabilities')
+  .description('List capability vocabulary or capabilities of one agent')
+  .argument('[agent]')
+  .action((id) => {
+    if (id) {
+      const agent = registry.get(id);
+      if (!agent) {
+        console.error(`agent not found: ${id}`);
+        process.exitCode = EXIT.NO_AGENT;
+        return;
+      }
+      emit(agent.capabilities, jsonMode, () => console.log(agent.capabilities.join('\n')));
+      return;
+    }
+    const agents = registry.list();
+    const data = CAPABILITY_VOCAB.map((cap) => ({
+      capability: cap,
+      agents: agents.filter((a) => a.capabilities.includes(cap)).map((a) => a.id),
+    }));
+    emit(data, jsonMode, () =>
+      console.log(table(['CAPABILITY', 'COUNT', 'AGENTS'], data.map((d) => [d.capability, String(d.agents.length), d.agents.slice(0, 5).join(', ')])))
+    );
+  });
+
+program
+  .command('route')
+  .description('Dry-run routing decision for a task spec or natural language prompt')
+  .argument('<task>', 'task.yaml path or natural language prompt')
+  .option('--prefer <id>', 'soft preference (repeatable)', collect, [])
+  .option('--exclude <id>', 'hard exclusion (repeatable)', collect, [])
+  .option('--capability <cap>', 'required capability (repeatable)', collect, [])
+  .option('--budget <mb>', 'max estimated memory in MB', Number)
+  .action((task, opts) => {
+    const spec = loadTaskSpec(task, {
+      prefer: opts.prefer,
+      exclude: opts.exclude,
+      capability: opts.capability,
+      budget: opts.budget,
+    });
+    const decision = routeTask(registry.list(), spec, { load: scheduler.loadRatio });
+    emit(decision, jsonMode, () => printDecision(decision));
+    if (!decision.selectedAgentId) process.exitCode = EXIT.NO_AGENT;
+  });
+
+program
+  .command('run')
+  .description('Route and dispatch a task to a local agent')
+  .argument('<task>', 'task.yaml path or natural language prompt')
+  .option('--agent <id>', 'skip routing and use this agent')
+  .option('--yes', 'confirm tasks with side effects')
+  .option('--cwd <dir>', 'working directory')
+  .option('--timeout <ms>', 'timeout in milliseconds', Number)
+  .option('--prefer <id>', 'soft preference (repeatable)', collect, [])
+  .option('--exclude <id>', 'hard exclusion (repeatable)', collect, [])
+  .option('--capability <cap>', 'required capability (repeatable)', collect, [])
+  .option('--budget <mb>', 'max estimated memory in MB', Number)
+  .action(async (task, opts) => {
+    try {
+      const spec = loadTaskSpec(task, {
+        cwd: opts.cwd,
+        prefer: opts.prefer,
+        exclude: opts.exclude,
+        capability: opts.capability,
+        budget: opts.budget,
+        timeout: opts.timeout,
+        agent: opts.agent,
+        yes: opts.yes,
+      });
+      const outcome = await executeTask(spec, { agent: opts.agent, yes: !!opts.yes });
+      emit(outcome, jsonMode, () => {
+        console.log(`Task:   ${outcome.taskId}`);
+        console.log(`Run:    ${outcome.runId}`);
+        console.log(`Agent:  ${outcome.agentId}`);
+        console.log(`Status: exit ${outcome.exitCode}${outcome.error ? ` (${outcome.error})` : ''}`);
+        console.log(`Log:    ${outcome.logPath}`);
+        if (outcome.artifacts.length) console.log(`Artifacts: ${outcome.artifacts.join(', ')}`);
+        if (outcome.stdout) console.log('--- stdout ---\n' + shorten(outcome.stdout, 4000));
+        if (outcome.stderr) console.log('--- stderr ---\n' + shorten(outcome.stderr, 2000));
+      });
+      if (outcome.exitCode !== 0) process.exitCode = outcome.error?.includes('timeout') ? EXIT.TIMEOUT : EXIT.UPSTREAM;
+    } catch (err) {
+      const code = (err as Error & { exitCode?: number }).exitCode;
+      if (!jsonMode) console.error(`error: ${(err as Error).message}`);
+      else console.log(JSON.stringify({ error: (err as Error).message }, null, 2));
+      process.exitCode = code ?? EXIT.ERROR;
+    }
+  });
+
+program
+  .command('dispatch')
+  .description('Execute a linear multi-phase plan')
+  .argument('<plan.yaml>')
+  .option('--yes', 'confirm tasks with side effects')
+  .option('--dry-run', 'validate plan without executing')
+  .action(async (planPath, opts) => {
+    if (!existsSync(resolve(planPath))) {
+      console.error(`plan not found: ${planPath}`);
+      process.exitCode = EXIT.USAGE;
+      return;
+    }
+    const plan = YAML.parse(readFileSync(resolve(planPath), 'utf8')) as {
+      version: number;
+      title: string;
+      phases: Array<{ title?: string; task: string; agent?: string; sideEffects?: TaskSpec['sideEffects']; passOutput?: boolean }>;
+    };
+    if (plan.version !== 1 || !Array.isArray(plan.phases) || plan.phases.length === 0) {
+      console.error('invalid plan: requires version 1 and non-empty phases');
+      process.exitCode = EXIT.USAGE;
+      return;
+    }
+    if (opts.dryRun) {
+      emit(plan, jsonMode, () =>
+        console.log(table(['PHASE', 'TASK', 'AGENT'], plan.phases.map((p, i) => [String(i + 1), shorten(p.task, 60), p.agent || 'auto'])))
+      );
+      return;
+    }
+    let prevOutput = '';
+    const results: ExecuteOutcome[] = [];
+    for (let i = 0; i < plan.phases.length; i++) {
+      const phase = plan.phases[i];
+      const prompt = phase.passOutput && prevOutput
+        ? `Previous phase output:\n${prevOutput.slice(0, 4000)}\n\nTask:\n${phase.task}`
+        : phase.task;
+      const spec = loadTaskSpec(/\.ya?ml$/i.test(prompt.trim()) ? prompt : JSON.stringify({
+        version: 1,
+        title: phase.title || shorten(phase.task, 80),
+        input: { prompt },
+        sideEffects: phase.sideEffects || 'none',
+      }), { yes: !!opts.yes });
+      const outcome = await executeTask(spec, { agent: phase.agent, yes: !!opts.yes });
+      results.push(outcome);
+      prevOutput = outcome.stdout;
+      if (!jsonMode) console.log(`[${i + 1}/${plan.phases.length}] ${outcome.agentId} -> exit ${outcome.exitCode} (${outcome.runId})`);
+      if (outcome.exitCode !== 0) {
+        process.exitCode = EXIT.UPSTREAM;
+        break;
+      }
+    }
+    emit(results, jsonMode, () => console.log(`Completed ${results.length}/${plan.phases.length} phases`));
+  });
+
+program
+  .command('logs')
+  .description('Show logs for a task or run id')
+  .argument('<id>')
+  .option('--stream <name>', 'stdout | stderr | timeline')
+  .option('--follow', 'poll for new output')
+  .action((id, opts) => {
+    const { runId } = resolveRunId(id);
+    const stream = (opts.stream || 'stdout') as 'stdout' | 'stderr' | 'timeline';
+    const read = () => trace.readLog(runId, stream) ?? '';
+    if (opts.follow) {
+      let last = '';
+      const print = () => {
+        const current = read();
+        if (current.length > last.length) {
+          process.stdout.write(current.slice(last.length));
+          last = current;
+        }
+      };
+      print();
+      const timer = setInterval(print, 500);
+      process.on('SIGINT', () => {
+        clearInterval(timer);
+        process.exit(0);
+      });
+      return;
+    }
+    const content = read();
+    if (!content) {
+      console.error(`no ${stream} log for ${runId}`);
+      process.exitCode = EXIT.ERROR;
+      return;
+    }
+    process.stdout.write(content);
+  });
+
+program
+  .command('history')
+  .description('Show recent runs')
+  .option('--limit <n>', 'max rows', Number, 20)
+  .action((opts) => {
+    const runs = registry.listRuns(opts.limit);
+    emit(
+      runs,
+      jsonMode,
+      () =>
+        console.log(
+          table(
+            ['RUN', 'TASK', 'AGENT', 'EXIT', 'DURATION_MS', 'STARTED_AT'],
+            runs.map((r) => [r.id, r.taskId, r.agentId, String(r.exitCode ?? '-'), String(r.durationMs ?? '-'), r.startedAt])
+          )
+        )
+    );
+  });
+
+program
+  .command('artifacts')
+  .description('List artifacts of a task or run')
+  .argument('<id>')
+  .action((id) => {
+    const { runId } = resolveRunId(id);
+    const artifacts = trace.listArtifacts(runId);
+    emit(artifacts, jsonMode, () => console.log(artifacts.length ? artifacts.join('\n') : '(none)'));
+  });
+
+const lshCmd = program.command('lsh').description('LSH integration (read-only)');
+lshCmd
+  .command('import <path>')
+  .description('Import an LSH probe snapshot')
+  .option('--dry-run', 'inspect without importing')
+  .action((path, opts) => {
+    if (!existsSync(resolve(path))) {
+      console.error(`snapshot not found: ${path}`);
+      process.exitCode = EXIT.USAGE;
+      return;
+    }
+    const health = discoverLsh(resolve(path));
+    if (opts.dryRun) {
+      emit(Object.fromEntries(health), jsonMode, () => console.log(table(['PORT', 'HEALTH'], [...health.entries()])));
+      return;
+    }
+    registry.importLshSnapshot(resolve(path), JSON.parse(readFileSync(resolve(path), 'utf8')));
+    emit({ imported: resolve(path), entries: health.size }, jsonMode, () =>
+      console.log(`Imported ${health.size} service states from ${path}`)
+    );
+  });
+
+program.parseAsync(process.argv).then(() => {
+  registry?.close();
+}).catch((err) => {
+  console.error(`fatal: ${(err as Error).stack || (err as Error).message}`);
+  process.exitCode = EXIT.ERROR;
+  registry?.close();
+});

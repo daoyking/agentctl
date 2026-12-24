@@ -1,0 +1,487 @@
+# agentctl — 本地 Agent 控制平面设计文档
+
+| 项 | 值 |
+|---|---|
+| 状态 | Draft v0.1，待评审 |
+| 日期 | 2026-12-23 |
+| 定位 | 本机异构 Agent 的注册、能力发现、任务路由、分发与可观测性 |
+| 约束 | 本地优先、零云依赖、单用户、可解释、人确认后执行 |
+| 技术栈 | Node.js 22 + TypeScript + SQLite + YAML |
+
+---
+
+## 0. 评审速览：需要拍板的 6 个决策
+
+| # | 决策点 | 建议默认值 | 影响 |
+|---|---|---|---|
+| D1 | 项目位置：独立仓库 vs 并入 LSH | 独立仓库 `agentctl`，通过只读 JSON/SQLite 与 LSH 互通 | 决定仓库与发布方式 |
+| D2 | 路由算法：确定性打分 vs LLM 决策 | MVP 用确定性打分（可解释、零成本、离线） | 决定 Router 实现复杂度 |
+| D3 | 任务执行模型：CLI 子进程 vs 长驻 daemon | MVP 纯短生命周期 CLI 进程，任务状态落 SQLite | 决定是否要常驻服务与端口 |
+| D4 | 命令执行确认：默认 dry-run vs 默认执行 | `route` 永远 dry-run；`run` 对 `sideEffects` 非 none 的任务强制 `--yes` | 安全边界 |
+| D5 | 数据目录 | `~/.local/share/agentctl/`（macOS 亦可读） | 决定配置与产物路径 |
+| D6 | 桌面 UI 时机 | MVP 不做 UI；V1 复用 `zcode/agenthub` Tauri 壳 | 决定 MVP 交付面 |
+
+> 评审时只需对上表逐条给「同意 / 改为 X」，即可进入编码阶段。
+
+---
+
+## 1. 目标与非目标
+
+### 1.1 目标
+
+1. **统一注册表**：把本机所有可承担任务的 Agent（CLI 工具、HTTP 服务、MCP Server）收敛到一份可查询的清单，带能力标签、健康状态、资源画像。
+2. **能力发现**：自动扫描常见配置源与端口，识别「已安装 / 在线 / 离线 / 已禁用」，离线不等于删除。
+3. **任务路由**：给定自然语言任务或结构化 Task Spec，输出「选谁 + 为什么 + 不选谁」，默认只给决策不执行。
+4. **任务分发与追踪**：按任务包协议把上下文交给选定 Adapter，记录全过程日志、退出码、产物路径，支持回放。
+5. **资源感知**：本机 M1 Pro 32GB 统一内存下，防止并发加载多个大模型导致 OOM 或排队超时。
+
+### 1.2 非目标（MVP 阶段明确不做）
+
+- 不做模型路由（已由 OmniRoute :20128 / OrcaRouter :7001 承担）
+- 不重复 LSH 的 L1/L2/L3 健康探针与 auto-scan 实现（只读复用其结果）
+- 不做 Agent 之间的自由对话或无限递归编排
+- 不做云端同步、多机协同、Web 服务、用户系统
+- 不做桌面 UI（V1 再说）
+
+### 1.3 本机实测基线（2026-12-23 探测）
+
+| 类别 | 实测存在 | 说明 |
+|---|---|---|
+| CLI | `claude` (`~/.local/bin/claude`)、`opencode`、`codex`、`hermes`、`gemini`、`ollama`、`llmfit`、`gh` | 路径分散在 `~/.local/bin` 与 `/opt/homebrew/bin` |
+| HTTP 在线 | Ollama `:11434`、magpie `:3425` | 健康可达 |
+| HTTP 离线但已登记 | OmniRoute `:20128`、OrcaRouter `:7001`、ChromaDB `:8100`、SearXNG `:8081` | **当前未监听**，注册表必须保留其定义并标记 `offline` |
+| MCP 来源 | `~/.workbuddy/mcp.json`（4 个，均 disabled）、`~/.claude.json`（3 个）、`~/.codex/config.toml`（TOML） | 多来源、格式异构、含 disabled 状态 |
+| WorkBuddy 本体 | 无 CLI 入口，通过 MCP Server 暴露 | 印证 MCP Adapter 是必需的，不能只做 CLI |
+
+---
+
+## 2. 核心概念模型
+
+```
+Agent        可被调度的能力单元（有唯一 id、adapter 类型、capabilities、资源画像）
+ ├─ Capability   原子能力标签，如 code.edit / test.run / doc.write / search.web / model.local
+ ├─ Endpoint     实际调用点（命令路径 / baseURL / MCP 启动命令）
+ ├─ Health       online | offline | degraded | disabled | unknown
+ └─ Resource     预估内存/显存占用、并发槽、冷启动耗时
+
+TaskSpec     一次任务的声明式描述（目标、输入、约束、验收、副作用等级）
+ ├─ TaskRun      TaskSpec 的一次执行实例（状态机、时间线、资源快照）
+ └─ Artifact     TaskRun 产出的文件/日志/结构化结果，统一落在 artifacts/<runId>/
+
+Plan          多任务编排（phase 序列 + 依赖关系），MVP 仅支持线性阶段
+```
+
+**关键抽象原则**：三类 Adapter 只在「如何启动、如何传输入、如何取输出」上不同；对上层一律暴露同一个 `AgentAdapter` 接口和统一的 `RunResult`。
+
+---
+
+## 3. 架构与模块边界
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│ 入口层   agentctl CLI (Commander)          [V1: agenthub UI] │
+├──────────────────────────────────────────────────────────────┤
+│ 控制平面                                                     │
+│   Discovery ──> Registry ──> Router ──> Scheduler ──> Trace  │
+│                    ↑                                         │
+│             LSH probe snapshot (只读)                        │
+├──────────────────────────────────────────────────────────────┤
+│ 适配层   StdioCliAdapter | HttpAdapter | McpStdioAdapter      │
+├──────────────────────────────────────────────────────────────┤
+│ 被管资源 本机 CLI / HTTP 服务 / MCP Server / 工作目录与仓库   │
+└──────────────────────────────────────────────────────────────┘
+```
+
+| 模块 | 职责 | 明确不负责 |
+|---|---|---|
+| `discovery` | 扫 PATH、已知配置源、本地端口、LSH 快照，产出候选清单 | 不做健康探测的细节实现 |
+| `registry` | SQLite CRUD、身份去重、手工覆盖、状态机 | 不存密钥 |
+| `router` | 能力匹配 + 确定性打分 + 解释输出 | 不启动进程、不调用 LLM |
+| `scheduler` | 并发槽、内存预算、超时、取消、阶段编排 | 不做跨机分发 |
+| `adapter/*` | 协议转换、stdio/HTTP/MCP 调用、输出归一化 | 不做任务语义判断 |
+| `trace` | 结构化日志、时间线、产物归档、回放 | 不做日志聚合服务 |
+
+---
+
+## 4. Registry 数据模型（SQLite）
+
+> Node 22.23.4 内置 `node:sqlite`；实现时先验证是否需要 `--experimental-sqlite`，若运行时不稳则回退 `better-sqlite3`，对上层仓储接口无影响。
+
+```sql
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE agents (
+  id              TEXT PRIMARY KEY,              -- 稳定 slug，如 claude-code / ollama
+  display_name    TEXT NOT NULL,
+  adapter         TEXT NOT NULL CHECK (adapter IN ('stdio','http','mcp')),
+  source          TEXT NOT NULL,                 -- path | config | port | lsh | manual
+  source_ref      TEXT,                          -- 配置文件路径或 URL，便于溯源
+  endpoint        TEXT NOT NULL,                 -- 命令路径 / baseURL / MCP 启动命令
+  args_json       TEXT NOT NULL DEFAULT '[]',
+  env_allowlist   TEXT NOT NULL DEFAULT '[]',    -- 允许透传的环境变量名，不含值
+  capabilities    TEXT NOT NULL DEFAULT '[]',    -- Capability 标签数组
+  health          TEXT NOT NULL DEFAULT 'unknown'
+                  CHECK (health IN ('online','offline','degraded','disabled','unknown')),
+  last_seen_at    TEXT,
+  mem_estimate_mb INTEGER NOT NULL DEFAULT 0,    -- 预估峰值内存；0 表示未知/不限制
+  max_concurrency INTEGER NOT NULL DEFAULT 1,
+  cold_start_ms   INTEGER NOT NULL DEFAULT 0,
+  cost_tier       TEXT NOT NULL DEFAULT 'local'  -- local | free | paid | unknown
+                  CHECK (cost_tier IN ('local','free','paid','unknown')),
+  priority        INTEGER NOT NULL DEFAULT 100,  -- 路由加分，越小越优先
+  enabled         INTEGER NOT NULL DEFAULT 1,
+  notes           TEXT,
+  created_at      TEXT NOT NULL,
+  updated_at      TEXT NOT NULL
+);
+
+CREATE TABLE agent_probes (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  agent_id    TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  checked_at  TEXT NOT NULL,
+  latency_ms  INTEGER,
+  status      TEXT NOT NULL,
+  detail_json TEXT
+);
+CREATE INDEX idx_probes_agent_time ON agent_probes(agent_id, checked_at DESC);
+
+CREATE TABLE tasks (
+  id            TEXT PRIMARY KEY,                -- task_<ulid>
+  title         TEXT NOT NULL,
+  spec_json     TEXT NOT NULL,                   -- 原始 TaskSpec
+  state         TEXT NOT NULL
+                CHECK (state IN ('draft','routed','queued','running','succeeded','failed','cancelled')),
+  selected_agent TEXT,
+  decision_json TEXT,                            -- Router 的完整打分解释
+  created_at    TEXT NOT NULL,
+  updated_at    TEXT NOT NULL
+);
+
+CREATE TABLE runs (
+  id           TEXT PRIMARY KEY,                 -- run_<ulid>
+  task_id      TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  agent_id     TEXT NOT NULL,
+  attempt      INTEGER NOT NULL DEFAULT 1,
+  started_at   TEXT NOT NULL,
+  ended_at     TEXT,
+  exit_code    INTEGER,
+  duration_ms  INTEGER,
+  mem_peak_mb  INTEGER,
+  log_path     TEXT,
+  artifacts_dir TEXT,
+  error        TEXT
+);
+CREATE INDEX idx_runs_task ON runs(task_id, attempt);
+
+CREATE TABLE lsh_snapshots (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  imported_at TEXT NOT NULL,
+  source_path TEXT NOT NULL,
+  payload_json TEXT NOT NULL
+);
+```
+
+### 4.1 身份去重规则
+
+按优先级：`source_ref + endpoint` 精确匹配 → 规范化 `basename(endpoint)` + `adapter` 匹配 → 人工 `id` 覆盖。手工条目（`source = 'manual'`）永远覆盖自动发现结果，且 `scan` 不删除手工条目。
+
+### 4.2 能力标签词表（MVP v1）
+
+| 标签 | 含义 | 典型 Agent |
+|---|---|---|
+| `code.read` / `code.edit` | 读写代码仓库 | claude-code, opencode, codex, hermes |
+| `test.run` | 执行构建与测试 | 同上 |
+| `shell.exec` | 本地命令执行 | 同上 |
+| `doc.write` | 文档撰写与整理 | claude-code, gemini, workbuddy-mcp |
+| `search.web` | 联网检索 | 具备联网工具的 Agent |
+| `model.local` | 本地模型推理 | ollama |
+| `model.route` | 模型网关（供其他 Agent 调用） | omniroute, orcarouter |
+| `embedding` | 向量化 | ollama(bge-m3) |
+| `knowledge.query` | 知识库检索 | anythingllm, openviking |
+| `mcp.tools` | 暴露 MCP 工具集 | 各 MCP Server |
+
+---
+
+## 5. Discovery 发现器规范
+
+扫描来源按 `source` 分层，逐条产出候选并记录 `source_ref`：
+
+| 来源 | 扫描方式 | 备注 |
+|---|---|---|
+| `path` | 内建 Agent 清单（`claude`/`opencode`/`codex`/`hermes`/`gemini`/`ollama`/`gh`）+ `PATH` 与 `~/.local/bin`、`/opt/homebrew/bin` | 不盲目扫全盘；`--probe` 时才跑 `--version` 做验证 |
+| `config` | `~/.workbuddy/mcp.json`、`~/.claude.json` 的 `mcpServers`、`~/.codex/config.toml` `[mcp_servers.*]`、`~/.config/opencode/` | 解析 `disabled` 字段并保持其状态，不擅自启用 |
+| `port` | 已知本地端口表（11434 Ollama、20128 OmniRoute、7001 OrcaRouter、8100 ChromaDB、8081 SearXNG、3425 magpie） | TCP 探活 300ms 超时；不通则写 `offline` 而非删除 |
+| `lsh` | 只读导入 LSH 的 scan/probe 快照（路径可配置，缺省跳过） | 仅补充健康与端口信息，不作为唯一发现源 |
+| `manual` | `agentctl agent add` 手写条目 | 最高优先级 |
+
+**扫描行为**：
+- `agentctl scan` 默认不修改 `health` 为 `online` 的既有记录，只更新 `last_seen_at` 与新增候选；`--probe` 才主动发健康请求。
+- `agentctl scan --prune` 才会把连续 N 次（默认 30 天）未见的自动条目标为 `offline`，**永不物理删除**。
+- 所有发现结果输出 diff 摘要：新增 / 状态变化 / 未变化，便于评审。
+
+---
+
+## 6. Adapter 接口规范
+
+### 6.1 统一契约
+
+```ts
+export interface AdapterContext {
+  agent: AgentRecord;
+  input: string;                 // 归一化后的任务提示词/请求体
+  cwd: string;                   // 工作目录
+  artifactsDir: string;          // 本轮产物目录
+  timeoutMs: number;
+  signal: AbortSignal;           // 取消信号
+  env: Record<string, string>;   // 仅 env_allowlist 内的变量
+  onLog: (chunk: LogChunk) => void;
+}
+
+export interface RunResult {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  artifacts: string[];           // 相对 artifactsDir 的路径
+  startedAt: string;
+  endedAt: string;
+  peakMemMb?: number;
+  error?: string;
+}
+
+export interface AgentAdapter {
+  readonly kind: 'stdio' | 'http' | 'mcp';
+  probe(ctx: Pick<AdapterContext, 'agent' | 'timeoutMs'>): Promise<ProbeResult>;
+  run(ctx: AdapterContext): Promise<RunResult>;
+  cancel(runId: string): Promise<void>;
+}
+```
+
+### 6.2 三类 Adapter 细节
+
+| Adapter | 调用方式 | 输入约定 | 输出归一化 | 特殊注意 |
+|---|---|---|---|---|
+| `stdio` | `spawn(endpoint, [...args, ...taskArgs], { cwd, env, stdio })` | TaskSpec 的 `prompt` 作为 stdin 或末尾位置参数（由 `args_json` 中的 `{{input}}` 占位符决定） | stdout + exitCode + 退出前自动归档 cwd 内指定 artifacts  glob | 杀进程组（`detached: true` + `process.kill(-pid)`）；禁止 shell 拼接，杜绝注入 |
+| `http` | `fetch(baseURL + path, { method, headers, body })` | OpenAI 兼容 `/v1/chat/completions` 或自定义路径（由 `args_json` 配置） | `choices[0].message.content` + usage | 仅允许 loopback 地址（`127.0.0.1` / `::1` / `localhost`）；超时与重试（最多 1 次） |
+| `mcp` | `spawn` MCP stdio server， handshake 后 `tools/list` + `tools/call` | 由 Router 选定的 tool name + arguments JSON | `content[].text` 合并 + `isError` 判定 | 启动即握手超时 5s；工具清单缓存到 `agent_probes.detail_json`；HTTP 型 MCP 走 `http` Adapter 的流模式（V1 可不做） |
+
+### 6.3 统一安全策略
+
+- **不落库密钥**：只记录 env 变量名白名单，真实值来自运行时进程环境或 `~/.agentctl/secrets`（权限 0600，不进 git）。
+- **输入不拼 shell**：所有 stdio 调用一律 `spawn` 数组参数。
+- **输出限流**：单轮 stdout/stderr 上限 10MB，超出截断并标记 `truncated`；日志逐块写盘而非全量驻留内存。
+- **网络边界**：HTTP Adapter 默认拒绝非 loopback host，除非 `agentctl agent add --allow-remote` 显式登记。
+
+---
+
+## 7. Task Spec 定义（YAML）
+
+```yaml
+# task.yaml
+version: 1
+id: task_review_pr_20261223       # 可选，缺省生成 ULID
+title: 审查 agentctl 设计文档并列出评审问题
+description: |
+  从架构完整性、安全边界、MVP 范围三个角度审阅 DESIGN.md，
+  输出不超过 10 条可执行评审意见。
+
+input:
+  prompt: "请审阅 docs/DESIGN.md ..."   # 归一化后传给 Adapter
+  files: ["docs/DESIGN.md"]             # 相对 cwd，随任务记录便于溯源
+
+constraints:
+  cwd: "/Users/jindy/Archive/WorkBuddy/agentctl"
+  prefer: ["claude-code", "hermes"]     # 软偏好，加分不强制
+  exclude: []                           # 硬排除
+  requiredCapabilities: ["code.read", "doc.write"]
+  maxBudgetMb: 4096                     # 本任务允许的最大预估内存
+  timeoutMs: 600000
+  maxDepth: 1                           # 编排深度上限，硬上限 2
+
+sideEffects: none                       # none | read_only | writes_files | external
+                                        # external 必须 --yes 才执行
+acceptance:
+  - "输出结构化问题清单"
+  - "不修改任何仓库文件"
+
+artifacts:
+  # 执行完成后从 cwd 收集并归档到 artifacts/<runId>/
+  collect: ["review-*.md"]
+```
+
+### 7.1 字段校验规则
+
+| 字段 | 必填 | 约束 |
+|---|---|---|
+| `version` | 是 | 固定 `1` |
+| `title` | 是 | 非空，≤120 字符 |
+| `input.prompt` | 是（或 `input.file` 指向含提示词的文本文件） | 非空 |
+| `constraints.requiredCapabilities` | 否 | 必须是 §4.2 词表内标签 |
+| `constraints.maxDepth` | 否 | 整数 0..2，默认 1；超过 2 直接拒绝 |
+| `sideEffects` | 是 | 枚举值；决定确认策略 |
+| `acceptance` | 否 | 字符串数组，仅作为路由上下文与人工核对清单，**MVP 不做自动验收判定** |
+
+---
+
+## 8. Router：确定性打分（决策 D2）
+
+**原则**：可解释、离线可用、零 token 成本。不做「LLM 选 LLM」的套娃。
+
+```
+score(agent, task) =
+    + 40   * capabilityCoverage       # requiredCapabilities 命中比例，缺一即淘汰
+    + 20   * healthFactor             # online=1.0, degraded=0.5, offline/unknown=0
+    + 15   * resourceFit              # mem_estimate_mb <= maxBudgetMb ? 1.0 : 淘汰
+    + 10   * preferenceBonus          # prefer 命中=1.0，exclude 命中直接淘汰
+    + 10   * costTierWeight           # local=1.0, free=0.8, paid=0.4, unknown=0.5
+    +  5   * priorityNormalized       # (200 - priority)/200，clamp 0..1
+    - 15   * coldStartPenalty         # cold_start_ms > 10000 时扣分
+    - 20   * loadPenalty              # 当前并发槽占用比例
+```
+
+**硬淘汰条件**：`enabled=0` / `health=disabled` / `health=offline` / `exclude` 命中 / 缺任一 `requiredCapabilities` / `mem_estimate_mb > maxBudgetMb`。（`sideEffects=external` 不在 Router 层淘汰，而在 CLI 层按 §12 强制 `--yes` 确认，避免外部动作被静默拒绝。）
+
+**`agentctl route` 输出示例（永远 dry-run）**：
+
+```
+Task: 审查 agentctl 设计文档并列出评审问题
+Required: code.read, doc.write | Budget: 4096MB | Side effects: none
+
+RANK  AGENT        ADAPTER  SCORE  REASON
+  1   claude-code  stdio    92.4   capabilities 2/2 · online · local · preference +10
+  2   hermes       stdio    87.1   capabilities 2/2 · online · preference +10
+  3   gemini       stdio    74.6   capabilities 2/2 · online · paid -6
+
+EXCLUDED
+  ollama          missing doc.write
+  omniroute       offline (port 20128 not listening)
+```
+
+加 `--json` 输出完整 `decision_json`（含各维度分项），便于写入 `tasks.decision_json` 和后续审计。
+
+---
+
+## 9. Scheduler 与资源预算
+
+| 机制 | MVP 规则 |
+|---|---|
+| 全局内存预算 | 默认 `0.75 * 物理内存`（本机约 24GB），可通过 `--mem-budget` 覆盖；`mem_estimate_mb` 未知的 Agent 按保守值 2048MB 计 |
+| 并发槽 | 全局默认 `2`；单 Agent 受自身 `max_concurrency` 限制；Ollama 单 slot 特性在 registry 中写死 `max_concurrency=1` |
+| 队列 | SQLite 持久化 FIFO，按 `priority` 排序；进程重启后可恢复 `queued` 任务 |
+| 超时 | 任务级 `timeoutMs` + Adapter 级握手超时，超时发 `AbortSignal` 并杀进程组 |
+| 编排深度 | `maxDepth` 硬上限 2；禁止 Agent 直接调用 `agentctl run`（避免递归） |
+| 锁 | SQLite 文件锁 + 单 writer 进程；并发执行由 `scheduler` 内部排队，不依赖外部守护进程 |
+
+> 针对本机已踩过的坑：`qwen3-coder:latest` 在 registry 中预设 `mem_estimate_mb=20480`、`max_concurrency=1`、`cold_start_ms=13000`。预算机制会自然阻止它与另一个大模型同时加载。
+
+---
+
+## 10. Trace / Artifacts / 审计
+
+```
+~/.local/share/agentctl/
+├── registry.db                    # 注册表 + 任务 + 运行记录
+├── runs/
+│   └── run_<ulid>/
+│       ├── stdout.log             # 逐块落盘
+│       ├── stderr.log
+│       ├── meta.json              # TaskSpec + decision_json + 资源快照
+│       └── artifacts/             # 按 artifacts.collect 归档
+└── config.toml                    # 全局配置（预算、已知端口、LSH 快照路径）
+```
+
+- `agentctl logs <taskId|runId> [--follow]` 读取结构化时间线。
+- `agentctl history [--json]` 查询历史运行：任务、选定 Agent、耗时、退出码、峰值内存。
+- 所有 `route` 决策落库，即使未执行，用于后续校准打分权重。
+
+---
+
+## 11. CLI 命令契约
+
+| 命令 | 说明 | 关键 flag |
+|---|---|---|
+| `agentctl scan` | 发现并更新注册表 | `--probe`、`--prune`、`--json`、`--dry-run` |
+| `agentctl status [agent]` | 查看健康、资源画像、最近运行 | `--json` |
+| `agentctl agent list / show / add / edit / disable / remove` | 注册表管理 | `--capability`、`--adapter`、`--allow-remote` |
+| `agentctl capabilities [agent]` | 查看能力标签与匹配 Agent | `--json` |
+| `agentctl route <task.yaml \| "自然语言">` | **永远 dry-run**，输出排序与理由 | `--json`、`--prefer`、`--exclude`、`--budget` |
+| `agentctl run <task.yaml \| "自然语言">` | 路由 → 确认 → 执行 → 归档 | `--agent`（跳过路由）、`--yes`、`--cwd`、`--timeout`、`--json` |
+| `agentctl dispatch <plan.yaml>` | 线性多阶段编排 | `--yes`、`--dry-run` |
+| `agentctl logs <id>` / `history` / `artifacts <id>` | 可观测性 | `--follow`、`--json` |
+| `agentctl lsh import <path>` | 只读导入 LSH 快照 | `--dry-run` |
+
+**退出码约定**：`0` 成功；`1` 通用错误；`2` 参数/校验错误；`3` 无可用 Agent；`4` 需要 `--yes` 确认；`5` 超时；`6` 被取消；`7` 上游 Agent 非零退出。
+
+**输出规范**：默认人类可读表格；所有命令支持 `--json` 输出稳定 JSON Schema，供脚本与 V1 UI 消费。
+
+---
+
+## 12. 安全与权限边界
+
+1. **人确认优先**：`route` 永远不执行；`run` 遇到 `sideEffects != none` 且未传 `--yes` 时退出码 4 并打印将执行的命令/请求摘要。
+2. **白名单环境**：只透传 `env_allowlist` 中的变量，避免把整份 `process.env`（含各类 API Key）无差别传给子进程。
+3. **禁用状态尊重**：MCP 配置里 `disabled: true` 的条目在注册表中保持 `disabled`，除非用户显式 `agentctl agent enable <id>`。
+4. **不代发外部消息**：邮件、IM、Git push 等外部动作必须 `sideEffects: external` + `--yes`，MVP 不提供自动审批。
+5. **审计可追溯**：每条运行记录含完整 TaskSpec、路由决策、启动命令摘要（不含密钥）、时间戳与产物路径。
+
+---
+
+## 13. 与现有项目的集成边界
+
+| 项目 | 关系 | 具体接口 |
+|---|---|---|
+| **LSH** | 上游数据源 | 只读导入其 scan/probe 快照（JSON 路径可配）；不写 LSH 的数据、不改其探针逻辑 |
+| **OmniRoute / OrcaRouter** | 下层模型网关 | 作为 `http` Agent 登记；`agentctl` 只调度任务，不参与模型选择 |
+| **`zcode/agenthub`** | V1 UI 宿主 | 通过 `agentctl status --json` / `history --json` 或只读 SQLite 读取数据，V1 再定 |
+| **Ollama** | 首个真实 `http` Adapter 验证对象 | `/api/tags` 探活 + `/v1/chat/completions` 调用，预设资源画像 |
+| **Claude Code / opencode / hermes** | 首批 `stdio` Adapter 验证对象 | `which` + `--version` 探活，预设能力标签 |
+
+---
+
+## 14. 范围与里程碑
+
+| 阶段 | 内容 | 验收标准 |
+|---|---|---|
+| **P0（MVP，本次）** | 仓库骨架、Registry DDL、Discovery（path/config/port）、`scan`、`status`、`agent` 管理、Router 打分、`route`、stdio/http Adapter、`run`、Trace/artifacts | 在本机跑 `scan` 发现 ≥8 个 CLI + ≥2 个在线服务 + ≥4 个 MCP；`route` 输出可解释排序；`run` 能真实调起一个本地 Agent 并归档日志 |
+| **P1** | MCP Adapter 完整实现、`dispatch` 线性编排、`lsh import`、并发调度与内存预算收紧、TUI 日志 | 完成一次两阶段任务分发并回放全过程 |
+| **P2** | `agenthub` UI 接入、历史决策校准权重、策略与审批流、MCP Server 形式对外暴露自身能力 | 可在桌面端查看与触发任务 |
+
+**明确延期**：多机分发、Agent 自由对话、自动验收判定、云端同步。
+
+---
+
+## 15. 仓库结构与技术选型
+
+```
+agentctl/
+├── package.json                 # bin: agentctl -> dist/cli.js
+├── tsconfig.json
+├── src/
+│   ├── cli/                     # Commander 命令注册与输出格式化
+│   ├── core/
+│   │   ├── types.ts             # Agent / TaskSpec / RunResult 类型
+│   │   ├── registry.ts          # SQLite 仓储
+│   │   ├── discovery/           # path / config / port / lsh 扫描器
+│   │   ├── router.ts            # 确定性打分
+│   │   ├── scheduler.ts         # 预算、队列、超时
+│   │   └── trace.ts             # 日志与产物
+│   ├── adapters/                # stdio / http / mcp
+│   └── config.ts                # 默认配置与已知清单
+├── docs/DESIGN.md
+└── test/                        # 单元测试 + mock agent 集成测试
+```
+
+选型理由：TypeScript 与用户既有前端栈一致；Commander + yaml 轻量无框架负担；SQLite 单文件零运维、天然契合本地优先；不引入 LangGraph/Mastra 等重型编排框架，因为 MVP 只需要确定性的任务路由与线性执行。
+
+---
+
+## 16. 评审检查点
+
+请重点确认：
+
+1. **D1～D6 六个决策**（§0）是否照建议执行；
+2. **能力标签词表**（§4.2）是否需要增删，尤其是否要区分「本地 CLI Agent」与「MCP 工具」的不同授权级别；
+3. **Router 权重**（§8）是否符合直觉：`capabilityCoverage` 40 分是否过高，是否应把健康权重提高；
+4. **内存预算策略**（§9）：`mem_estimate_mb` 靠手工预置 + 启发式，是否接受「MVP 先预置本机已知 Agent，未知按 2048MB 保守估计」；
+5. **Task Spec 字段**（§7）是否够用，是否需要加 `retry` / `onFailure` / `env` 覆盖；
+6. **MVP 边界**（§14）是否要收得更小（例如先只做 `scan` + `status` + `route`，把 `run` 推到 P1）。
