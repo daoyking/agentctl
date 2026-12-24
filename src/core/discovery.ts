@@ -186,6 +186,10 @@ export function discoverConfig(): NewAgent[] {
         sourceRef: `${source.path}#${name}`,
         endpoint,
         args,
+        envAllowlist:
+          config.env && typeof config.env === 'object' && !Array.isArray(config.env)
+            ? Object.keys(config.env)
+            : [],
         capabilities: ['mcp.tools'],
         health: disabled ? 'disabled' : 'unknown',
         enabled: !disabled,

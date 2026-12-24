@@ -263,7 +263,7 @@ export interface AgentAdapter {
 |---|---|---|---|---|
 | `stdio` | `spawn(endpoint, [...args, ...taskArgs], { cwd, env, stdio })` | TaskSpec 的 `prompt` 作为 stdin 或末尾位置参数（由 `args_json` 中的 `{{input}}` 占位符决定） | stdout + exitCode + 退出前自动归档 cwd 内指定 artifacts  glob | 杀进程组（`detached: true` + `process.kill(-pid)`）；禁止 shell 拼接，杜绝注入 |
 | `http` | `fetch(baseURL + path, { method, headers, body })` | OpenAI 兼容 `/v1/chat/completions` 或自定义路径（由 `args_json` 配置） | `choices[0].message.content` + usage | 仅允许 loopback 地址（`127.0.0.1` / `::1` / `localhost`）；超时与重试（最多 1 次） |
-| `mcp` | `spawn` MCP stdio server， handshake 后 `tools/list` + `tools/call` | 由 Router 选定的 tool name + arguments JSON | `content[].text` 合并 + `isError` 判定 | 启动即握手超时 5s；工具清单缓存到 `agent_probes.detail_json`；HTTP 型 MCP 走 `http` Adapter 的流模式（V1 可不做） |
+| `mcp` | stdio NDJSON 或 Streamable HTTP（按 `endpoint` 自动选择）JSON-RPC 2.0：`initialize` → `notifications/initialized` → `tools/list` → `tools/call` | `input` 为 JSON `{"tool": "...", "arguments": {...}}` 时显式调用；普通文本按 `inputSchema` 自动映射到首个 string 参数并选择首个工具 | `content[].text` 合并 + `isError` 判定（isError 视为 exit 1） | 握手超时 5s；工具清单缓存到 `agent_probes.detail_json`；HTTP 型强制 loopback、支持 JSON/SSE 与 `Mcp-Session-Id`；stdio 用进程组取消；`argsJson` 支持对象形式 `{args, tool, toolArgs, env, transport}` |
 
 ### 6.3 统一安全策略
 
@@ -404,6 +404,8 @@ EXCLUDED
 | `agentctl status [agent]` | 查看健康、资源画像、最近运行 | `--json` |
 | `agentctl agent list / show / add / edit / disable / remove` | 注册表管理 | `--capability`、`--adapter`、`--allow-remote` |
 | `agentctl capabilities [agent]` | 查看能力标签与匹配 Agent | `--json` |
+| `agentctl mcp tools <agent>` | 执行 `tools/list` 并缓存工具清单到 probe 历史 | `--timeout`、`--json` |
+| `agentctl mcp call <agent> <tool>` | 执行 `tools/call`（`isError` 退出码 7） | `--args '<json>'`、`--timeout`、`--json` |
 | `agentctl route <task.yaml \| "自然语言">` | **永远 dry-run**，输出排序与理由 | `--json`、`--prefer`、`--exclude`、`--budget` |
 | `agentctl run <task.yaml \| "自然语言">` | 路由 → 确认 → 执行 → 归档 | `--agent`（跳过路由）、`--yes`、`--cwd`、`--timeout`、`--json` |
 | `agentctl dispatch <plan.yaml>` | 线性多阶段编排 | `--yes`、`--dry-run` |
@@ -443,7 +445,7 @@ EXCLUDED
 | 阶段 | 内容 | 验收标准 |
 |---|---|---|
 | **P0（MVP，本次）** | 仓库骨架、Registry DDL、Discovery（path/config/port）、`scan`、`status`、`agent` 管理、Router 打分、`route`、stdio/http Adapter、`run`、Trace/artifacts | 在本机跑 `scan` 发现 ≥8 个 CLI + ≥2 个在线服务 + ≥4 个 MCP；`route` 输出可解释排序；`run` 能真实调起一个本地 Agent 并归档日志 |
-| **P1** | MCP Adapter 完整实现、`dispatch` 线性编排、`lsh import`、并发调度与内存预算收紧、TUI 日志 | 完成一次两阶段任务分发并回放全过程 |
+| **P1（进行中）** | MCP Adapter 完整实现（stdio/HTTP `tools/list` + `tools/call`）、`mcp tools` / `mcp call` CLI、`dispatch` 线性编排、`lsh import`、并发调度与内存预算收紧、TUI 日志 | 完成一次两阶段任务分发并回放全过程；**MCP Adapter 已交付（21/21 测试通过，本机 magpie HTTP MCP 实测 4 个工具与真实调用）** |
 | **P2** | `agenthub` UI 接入、历史决策校准权重、策略与审批流、MCP Server 形式对外暴露自身能力 | 可在桌面端查看与触发任务 |
 
 **明确延期**：多机分发、Agent 自由对话、自动验收判定、云端同步。

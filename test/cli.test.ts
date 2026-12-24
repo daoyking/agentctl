@@ -114,4 +114,61 @@ describe('CLI end-to-end', () => {
       rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it('discovers MCP tools, calls them and dispatches an MCP task', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'agentctl-mcp-e2e-'));
+    const dataDir = join(tmp, 'data');
+    const mcpFixture = join(here, 'fixtures', 'mock-mcp-server.mjs');
+    try {
+      const add = runCli(dataDir, [
+        'agent', 'add', 'mcp-mock',
+        '--adapter', 'mcp',
+        '--endpoint', process.execPath,
+        '--args', JSON.stringify([mcpFixture]),
+        '--capability', 'mcp.tools',
+        '--priority', '1',
+      ]);
+      assert.equal(add.status, 0, add.stderr);
+
+      const tools = runCli(dataDir, ['mcp', 'tools', 'mcp-mock', '--json']);
+      assert.equal(tools.status, 0, tools.stderr);
+      const toolList = tools.json();
+      assert.deepEqual(toolList.map((t: { name: string }) => t.name), ['echo', 'fail']);
+
+      const detail = runCli(dataDir, ['status', 'mcp-mock', '--json']);
+      assert.equal(detail.status, 0, detail.stderr);
+      const detailData = detail.json();
+      assert.equal(detailData.agent.health, 'online');
+      assert.equal(detailData.probes[0].detail.toolCount, 2);
+
+      const call = runCli(dataDir, [
+        'mcp', 'call', 'mcp-mock', 'echo',
+        '--args', '{"text":"cli call"}',
+        '--json',
+      ]);
+      assert.equal(call.status, 0, call.stderr);
+      assert.equal(call.json().text, 'echo: cli call');
+
+      const failed = runCli(dataDir, ['mcp', 'call', 'mcp-mock', 'fail', '--json']);
+      assert.equal(failed.status, 7);
+      assert.equal(failed.json().isError, true);
+
+      const run = runCli(dataDir, [
+        'run',
+        JSON.stringify({
+          version: 1,
+          title: 'mcp dispatch',
+          input: { prompt: 'via run' },
+          sideEffects: 'none',
+        }),
+        '--agent', 'mcp-mock',
+        '--json',
+      ]);
+      assert.equal(run.status, 0, run.stderr);
+      assert.equal(run.json().exitCode, 0);
+      assert.match(run.json().stdout, /echo: via run/);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });

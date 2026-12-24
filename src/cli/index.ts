@@ -4,6 +4,7 @@ import { join, resolve } from 'node:path';
 import { Command } from 'commander';
 import YAML from 'yaml';
 import { getAdapter } from '../adapters/index.js';
+import { MCP_HANDSHAKE_TIMEOUT_MS, connectMcp, renderMcpContent, type McpClient } from '../adapters/mcp.js';
 import {
   CAPABILITY_VOCAB,
   DB_PATH,
@@ -282,9 +283,16 @@ program
         process.exitCode = EXIT.NO_AGENT;
         return;
       }
-      const probes = registry.db
-        .prepare('SELECT checked_at, latency_ms, status, detail_json FROM agent_probes WHERE agent_id = ? ORDER BY checked_at DESC LIMIT 5')
-        .all(id);
+      const probes = (
+        registry.db
+          .prepare('SELECT checked_at, latency_ms, status, detail_json FROM agent_probes WHERE agent_id = ? ORDER BY checked_at DESC LIMIT 5')
+          .all(id) as Array<{ checked_at: string; latency_ms: number; status: string; detail_json: string | null }>
+      ).map((p) => ({
+        checkedAt: p.checked_at,
+        latencyMs: p.latency_ms,
+        status: p.status,
+        detail: p.detail_json ? JSON.parse(p.detail_json) : null,
+      }));
       const runs = registry.listRuns().filter((r) => r.agentId === id).slice(0, 5);
       emit(
         { agent, probes, runs },
@@ -491,6 +499,100 @@ program
     emit(data, jsonMode, () =>
       console.log(table(['CAPABILITY', 'COUNT', 'AGENTS'], data.map((d) => [d.capability, String(d.agents.length), d.agents.slice(0, 5).join(', ')])))
     );
+  });
+
+const mcpCmd = program.command('mcp').description('Inspect and invoke MCP servers (tools/list, tools/call)');
+
+mcpCmd
+  .command('tools <agent>')
+  .description('List tools exposed by an MCP server and cache the result in probe history')
+  .option('--timeout <ms>', 'handshake / request timeout in ms', Number, 15_000)
+  .action(async (id, opts) => {
+    const agent = registry.get(id);
+    if (!agent) {
+      console.error(`agent not found: ${id}`);
+      process.exitCode = EXIT.NO_AGENT;
+      return;
+    }
+    const started = Date.now();
+    let client: McpClient | undefined;
+    try {
+      client = await connectMcp(agent, { timeoutMs: opts.timeout });
+      const tools = await client.listTools(opts.timeout);
+      const transport = client.info.transport;
+      registry.recordProbe(id, 'online', Date.now() - started, {
+        protocolVersion: client.info.protocolVersion,
+        serverInfo: client.info.serverInfo,
+        transport,
+        toolCount: tools.length,
+        tools: tools.map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema })),
+      });
+      emit(tools, jsonMode, () => {
+        console.log(`MCP: ${id} | transport: ${transport} | tools: ${tools.length}`);
+        if (tools.length) {
+          console.log(
+            table(
+              ['NAME', 'DESCRIPTION'],
+              tools.map((t) => [t.name, shorten(t.description || '', 100)])
+            )
+          );
+        }
+      });
+    } catch (err) {
+      const message = (err as Error).message;
+      registry.recordProbe(id, 'offline', Date.now() - started, { reason: message });
+      if (jsonMode) console.log(JSON.stringify({ error: message }, null, 2));
+      else console.error(`mcp tools failed: ${message}`);
+      process.exitCode = EXIT.UPSTREAM;
+    } finally {
+      await client?.close().catch(() => {});
+    }
+  });
+
+mcpCmd
+  .command('call <agent> <tool>')
+  .description('Call a tool on an MCP server')
+  .option('--args <json>', 'arguments JSON object')
+  .option('--timeout <ms>', 'request timeout in ms', Number, 60_000)
+  .action(async (id, tool, opts) => {
+    const agent = registry.get(id);
+    if (!agent) {
+      console.error(`agent not found: ${id}`);
+      process.exitCode = EXIT.NO_AGENT;
+      return;
+    }
+    let args: Record<string, unknown> = {};
+    if (opts.args) {
+      try {
+        const parsed = JSON.parse(opts.args);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw new Error('arguments must be a JSON object');
+        }
+        args = parsed as Record<string, unknown>;
+      } catch (err) {
+        console.error(`invalid --args: ${(err as Error).message}`);
+        process.exitCode = EXIT.USAGE;
+        return;
+      }
+    }
+    let client: McpClient | undefined;
+    try {
+      client = await connectMcp(agent, { timeoutMs: Math.min(MCP_HANDSHAKE_TIMEOUT_MS, opts.timeout) });
+      const result = await client.callTool(tool, args, opts.timeout);
+      const text = renderMcpContent(result.content);
+      emit({ tool, isError: !!result.isError, text, content: result.content }, jsonMode, () => {
+        console.log(`Tool: ${tool}${result.isError ? ' (isError)' : ''}`);
+        console.log(text || '(no content)');
+      });
+      if (result.isError) process.exitCode = EXIT.UPSTREAM;
+    } catch (err) {
+      const message = (err as Error).message;
+      if (jsonMode) console.log(JSON.stringify({ error: message }, null, 2));
+      else console.error(`mcp call failed: ${message}`);
+      process.exitCode = EXIT.UPSTREAM;
+    } finally {
+      await client?.close().catch(() => {});
+    }
   });
 
 program
