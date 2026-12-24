@@ -87,6 +87,41 @@ export class Trace {
     return existsSync(file) ? readFileSync(file, 'utf8') : null;
   }
 
+  writePlanSummary(planId: string, data: Record<string, unknown>): string {
+    const dir = join(this.baseDir, 'plans');
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, `${planId}.json`);
+    writeFileSync(file, JSON.stringify({ planId, createdAt: nowIso(), ...data }, null, 2), 'utf8');
+    return file;
+  }
+
+  getPlanSummary(planId: string): Record<string, unknown> | null {
+    const file = join(this.baseDir, 'plans', `${planId}.json`);
+    return existsSync(file) ? (JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>) : null;
+  }
+
+  listPlanSummaries(): Array<{ id: string; createdAt: string; title: string; phases: number }> {
+    const dir = join(this.baseDir, 'plans');
+    if (!existsSync(dir)) return [];
+    return readdirSync(dir)
+      .filter((name) => name.endsWith('.json'))
+      .map((name) => {
+        try {
+          const data = JSON.parse(readFileSync(join(dir, name), 'utf8')) as Record<string, unknown>;
+          return {
+            id: String(data.planId || name.replace(/\.json$/, '')),
+            createdAt: String(data.createdAt || ''),
+            title: String(data.title || ''),
+            phases: Array.isArray(data.phases) ? data.phases.length : 0,
+          };
+        } catch {
+          return null;
+        }
+      })
+      .filter((x): x is { id: string; createdAt: string; title: string; phases: number } => x !== null)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+
   listArtifacts(runId: string): string[] {
     const dir = join(this.runDir(runId), 'artifacts');
     if (!existsSync(dir)) return [];

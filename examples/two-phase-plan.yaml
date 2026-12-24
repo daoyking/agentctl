@@ -1,0 +1,18 @@
+version: 1
+title: 本地 Agent 巡检两阶段分发（MCP 计算 → 本地报告）
+phases:
+  - title: 通过本机 MCP run_code 计算健康指标
+    agent: mcp-claude-magpie
+    capability: [mcp.tools]
+    timeout: 30000
+    task: '{"tool":"run_code","arguments":{"code":"const total=25;const byHealth={online:9,offline:4,disabled:4,unknown:7,degraded:1};return JSON.stringify({total,online:byHealth.online,ratio:+(byHealth.online/total).toFixed(2),byHealth:Object.entries(byHealth).map(([health,count])=>({health,count}))})"}}'
+  - title: 由本地 report agent 生成巡检报告
+    agent: local-report
+    capability: [doc.write]
+    sideEffects: writes_files
+    passOutput: true
+    cwd: examples
+    timeout: 30000
+    artifacts:
+      collect: ["out/agentctl-dispatch-report.md"]
+    task: "根据上一阶段 JSON 指标生成 Markdown 巡检报告"

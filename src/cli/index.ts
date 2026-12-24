@@ -2,7 +2,6 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { Command } from 'commander';
-import YAML from 'yaml';
 import { getAdapter } from '../adapters/index.js';
 import { MCP_HANDSHAKE_TIMEOUT_MS, connectMcp, renderMcpContent, type McpClient } from '../adapters/mcp.js';
 import {
@@ -12,13 +11,14 @@ import {
   RUNS_DIR,
 } from '../core/config.js';
 import { discoverConfig, discoverLsh, discoverPath, discoverPorts, runDiscovery } from '../core/discovery.js';
+import { ulid } from '../core/ids.js';
 import { Registry } from '../core/registry.js';
 import { routeTask } from '../core/router.js';
 import { Scheduler } from '../core/scheduler.js';
 import { Trace } from '../core/trace.js';
 import type { AgentRecord, RouteDecision, TaskSpec } from '../core/types.js';
 import { emit, shorten, table } from './format.js';
-import { loadTaskSpec, type TaskOverrides } from './spec.js';
+import { buildPhaseSpec, loadPlanSpec, loadTaskSpec, type TaskOverrides } from './spec.js';
 
 const EXIT = {
   OK: 0,
@@ -140,13 +140,20 @@ async function executeTask(spec: TaskSpec, overrides: TaskOverrides = {}): Promi
   const task = registry.createTask(spec, decision, 'routed');
   const run = registry.createRun(task.id, agent.id);
   const cwd = spec.constraints?.cwd || process.cwd();
+  let parsedArgs: unknown;
+  try {
+    parsedArgs = JSON.parse(agent.argsJson);
+  } catch {
+    parsedArgs = [];
+  }
+  const commandArgs = Array.isArray(parsedArgs) ? parsedArgs.map(String) : [];
   const runDir = trace.prepare(run.id, {
     taskId: task.id,
     agentId: agent.id,
     title: spec.title,
     sideEffects: spec.sideEffects,
     decision,
-    command: [agent.endpoint, ...(JSON.parse(agent.argsJson) as string[])],
+    command: [agent.endpoint, ...commandArgs],
   });
   trace.event(run.id, 'run.created', { agentId: agent.id, cwd });
 
@@ -426,7 +433,7 @@ agentCmd
   .option('--cost <tier>')
   .option('--priority <n>', 'routing priority', Number)
   .option('--notes <text>')
-  .action((id, opts) => {
+  .action(async (id, opts) => {
     const existing = registry.get(id);
     if (!existing) {
       console.error(`agent not found: ${id}`);
@@ -444,7 +451,15 @@ agentCmd
       priority: opts.priority ?? existing.priority,
       notes: opts.notes ?? existing.notes,
     });
-    emit(updated, jsonMode, () => console.log(`updated: ${id}`));
+    if (updated) {
+      try {
+        const probe = await getAdapter(updated.adapter).probe(updated);
+        registry.recordProbe(id, probe.status, probe.latencyMs, probe.detail);
+      } catch (err) {
+        registry.recordProbe(id, 'offline', 0, { reason: (err as Error).message });
+      }
+    }
+    emit(registry.get(id), jsonMode, () => console.log(`updated: ${id} (${registry.get(id)?.health})`));
   });
 
 for (const [name, enabled] of [['enable', true], ['disable', false]] as const) {
@@ -659,6 +674,17 @@ program
     }
   });
 
+interface PlanPhaseResult {
+  index: number;
+  title: string;
+  taskId?: string;
+  runId?: string;
+  agentId?: string;
+  exitCode?: number;
+  artifacts: string[];
+  error?: string;
+}
+
 program
   .command('dispatch')
   .description('Execute a linear multi-phase plan')
@@ -666,50 +692,105 @@ program
   .option('--yes', 'confirm tasks with side effects')
   .option('--dry-run', 'validate plan without executing')
   .action(async (planPath, opts) => {
-    if (!existsSync(resolve(planPath))) {
-      console.error(`plan not found: ${planPath}`);
+    let plan;
+    try {
+      plan = loadPlanSpec(planPath);
+    } catch (err) {
+      console.error(`error: ${(err as Error).message}`);
       process.exitCode = EXIT.USAGE;
       return;
     }
-    const plan = YAML.parse(readFileSync(resolve(planPath), 'utf8')) as {
-      version: number;
-      title: string;
-      phases: Array<{ title?: string; task: string; agent?: string; sideEffects?: TaskSpec['sideEffects']; passOutput?: boolean }>;
-    };
-    if (plan.version !== 1 || !Array.isArray(plan.phases) || plan.phases.length === 0) {
-      console.error('invalid plan: requires version 1 and non-empty phases');
-      process.exitCode = EXIT.USAGE;
-      return;
-    }
+    const planId = ulid('plan');
     if (opts.dryRun) {
-      emit(plan, jsonMode, () =>
-        console.log(table(['PHASE', 'TASK', 'AGENT'], plan.phases.map((p, i) => [String(i + 1), shorten(p.task, 60), p.agent || 'auto'])))
-      );
+      emit({ planId, dryRun: true, ...plan }, jsonMode, () => {
+        console.log(`Plan: ${plan.title} (${plan.phases.length} phases)`);
+        console.log(
+          table(
+            ['PHASE', 'TITLE', 'AGENT', 'CAPABILITIES', 'SIDE_EFFECTS', 'PASS_OUTPUT'],
+            plan.phases.map((p, i) => [
+              String(i + 1),
+              shorten(p.title || p.task, 40),
+              p.agent || 'auto',
+              (p.capability || []).join(',') || '-',
+              p.sideEffects || 'none',
+              p.passOutput ? 'yes' : 'no',
+            ])
+          )
+        );
+      });
       return;
     }
+
     let prevOutput = '';
-    const results: ExecuteOutcome[] = [];
-    for (let i = 0; i < plan.phases.length; i++) {
-      const phase = plan.phases[i];
-      const prompt = phase.passOutput && prevOutput
-        ? `Previous phase output:\n${prevOutput.slice(0, 4000)}\n\nTask:\n${phase.task}`
-        : phase.task;
-      const spec = loadTaskSpec(/\.ya?ml$/i.test(prompt.trim()) ? prompt : JSON.stringify({
-        version: 1,
-        title: phase.title || shorten(phase.task, 80),
-        input: { prompt },
-        sideEffects: phase.sideEffects || 'none',
-      }), { yes: !!opts.yes });
-      const outcome = await executeTask(spec, { agent: phase.agent, yes: !!opts.yes });
-      results.push(outcome);
-      prevOutput = outcome.stdout;
-      if (!jsonMode) console.log(`[${i + 1}/${plan.phases.length}] ${outcome.agentId} -> exit ${outcome.exitCode} (${outcome.runId})`);
-      if (outcome.exitCode !== 0) {
-        process.exitCode = EXIT.UPSTREAM;
-        break;
+    const phaseResults: PlanPhaseResult[] = [];
+    let status = 'succeeded';
+    let summaryPath = '';
+    const writeSummary = () => {
+      summaryPath = trace.writePlanSummary(planId, {
+        title: plan.title,
+        planPath: resolve(planPath),
+        status,
+        phases: phaseResults,
+      });
+    };
+
+    try {
+      for (let i = 0; i < plan.phases.length; i++) {
+        const phase = plan.phases[i];
+        const spec = buildPhaseSpec(phase, prevOutput);
+        const outcome = await executeTask(spec, { agent: phase.agent, yes: !!opts.yes });
+        phaseResults.push({
+          index: i + 1,
+          title: spec.title,
+          taskId: outcome.taskId,
+          runId: outcome.runId,
+          agentId: outcome.agentId,
+          exitCode: outcome.exitCode,
+          artifacts: outcome.artifacts,
+          ...(outcome.error ? { error: outcome.error } : {}),
+        });
+        prevOutput = outcome.stdout;
+        if (!jsonMode) {
+          console.log(`[${i + 1}/${plan.phases.length}] ${outcome.agentId} -> exit ${outcome.exitCode} (${outcome.runId})`);
+        }
+        if (outcome.exitCode !== 0) {
+          status = 'failed';
+          process.exitCode = outcome.error?.includes('timeout') ? EXIT.TIMEOUT : EXIT.UPSTREAM;
+          break;
+        }
       }
+    } catch (err) {
+      status = 'failed';
+      const message = (err as Error).message;
+      phaseResults.push({
+        index: phaseResults.length + 1,
+        title: plan.phases[phaseResults.length]?.title || '',
+        artifacts: [],
+        error: message,
+      });
+      const code = (err as Error & { exitCode?: number }).exitCode;
+      process.exitCode = code ?? EXIT.ERROR;
+      if (!jsonMode) console.error(`error: ${message}`);
+    } finally {
+      writeSummary();
     }
-    emit(results, jsonMode, () => console.log(`Completed ${results.length}/${plan.phases.length} phases`));
+
+    emit(
+      {
+        planId,
+        title: plan.title,
+        status,
+        completed: phaseResults.filter((p) => p.exitCode === 0).length,
+        total: plan.phases.length,
+        phases: phaseResults,
+        summaryPath,
+      },
+      jsonMode,
+      () => {
+        console.log(`Plan: ${planId} | ${status} | ${phaseResults.length}/${plan.phases.length} phases`);
+        console.log(`Summary: ${summaryPath}`);
+      }
+    );
   });
 
 program
@@ -775,6 +856,40 @@ program
     const { runId } = resolveRunId(id);
     const artifacts = trace.listArtifacts(runId);
     emit(artifacts, jsonMode, () => console.log(artifacts.length ? artifacts.join('\n') : '(none)'));
+  });
+
+const plansCmd = program.command('plans').description('Inspect dispatched plan summaries');
+plansCmd.action(() => {
+  const plans = trace.listPlanSummaries();
+  emit(plans, jsonMode, () =>
+    console.log(
+      plans.length
+        ? table(
+            ['PLAN', 'TITLE', 'PHASES', 'CREATED_AT'],
+            plans.map((p) => [p.id, shorten(p.title, 50), String(p.phases), p.createdAt])
+          )
+        : '(none)'
+    )
+  );
+});
+plansCmd
+  .command('show <id>')
+  .description('Show a plan summary with phase-level replay details')
+  .action((id) => {
+    const data = trace.getPlanSummary(id);
+    if (!data) {
+      console.error(`plan not found: ${id}`);
+      process.exitCode = EXIT.ERROR;
+      return;
+    }
+    emit(data, jsonMode, () => {
+      console.log(`Plan: ${id} | ${data.title} | ${data.status}`);
+      for (const p of (data.phases as Array<Record<string, unknown>>) || []) {
+        console.log(
+          `  [${p.index}] ${p.title} -> ${p.agentId || '-'} exit ${p.exitCode ?? '-'} (${p.runId || '-'}) artifacts: ${((p.artifacts as string[]) || []).join(', ') || '-'}${p.error ? ` error: ${p.error}` : ''}`
+        );
+      }
+    });
   });
 
 const lshCmd = program.command('lsh').description('LSH integration (read-only)');

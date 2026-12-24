@@ -374,7 +374,7 @@ export class Registry {
       .run(
         merged.displayName,
         merged.endpoint,
-        JSON.stringify(merged.argsJson),
+        merged.argsJson,
         JSON.stringify(merged.envAllowlist),
         JSON.stringify(merged.capabilities),
         merged.health,

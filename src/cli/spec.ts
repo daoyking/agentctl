@@ -14,6 +14,7 @@ export interface TaskOverrides {
   agent?: string;
   yes?: boolean;
   args?: string[];
+  artifacts?: string[];
 }
 
 export function loadTaskSpec(input: string, overrides: TaskOverrides = {}): TaskSpec {
@@ -51,12 +52,96 @@ export function loadTaskSpec(input: string, overrides: TaskOverrides = {}): Task
     ...(overrides.budget !== undefined ? { maxBudgetMb: overrides.budget } : {}),
     ...(overrides.timeout !== undefined ? { timeoutMs: overrides.timeout } : {}),
   };
+  if (overrides.artifacts) {
+    spec.artifacts = { ...(spec.artifacts || {}), collect: overrides.artifacts };
+  }
   return spec;
 }
 
 function shortenTitle(input: string): string {
   const clean = input.replace(/\s+/g, ' ').trim();
   return clean.length <= 80 ? clean : clean.slice(0, 79) + '…';
+}
+
+export interface PlanPhase {
+  title?: string;
+  task: string;
+  agent?: string;
+  sideEffects?: SideEffects;
+  passOutput?: boolean;
+  cwd?: string;
+  capability?: string[];
+  prefer?: string[];
+  exclude?: string[];
+  budget?: number;
+  timeout?: number;
+  artifacts?: string[] | { collect?: string[] };
+}
+
+export interface PlanSpec {
+  version: number;
+  title: string;
+  phases: PlanPhase[];
+}
+
+export function loadPlanSpec(path: string): PlanSpec {
+  const full = resolve(path);
+  if (!existsSync(full)) throw new Error(`plan not found: ${path}`);
+  const plan = YAML.parse(readFileSync(full, 'utf8')) as PlanSpec;
+  if (!plan || plan.version !== 1 || !Array.isArray(plan.phases) || plan.phases.length === 0) {
+    throw new Error('invalid plan: requires version 1 and non-empty phases');
+  }
+  if (!plan.title || typeof plan.title !== 'string') {
+    plan.title = shortenTitle(path);
+  }
+  for (const [index, phase] of plan.phases.entries()) {
+    if (!phase || typeof phase.task !== 'string' || !phase.task.trim()) {
+      throw new Error(`plan phase ${index + 1} requires a task string`);
+    }
+    if (phase.sideEffects && !(SIDE_EFFECTS as readonly string[]).includes(phase.sideEffects)) {
+      throw new Error(`plan phase ${index + 1} has invalid sideEffects: ${phase.sideEffects}`);
+    }
+    for (const cap of phase.capability || []) {
+      if (!(CAPABILITY_VOCAB as readonly string[]).includes(cap)) {
+        throw new Error(`plan phase ${index + 1} has unknown capability: ${cap}`);
+      }
+    }
+    const collect = Array.isArray(phase.artifacts) ? phase.artifacts : phase.artifacts?.collect;
+    if (collect !== undefined && (!Array.isArray(collect) || collect.some((p) => typeof p !== 'string'))) {
+      throw new Error(`plan phase ${index + 1} has invalid artifacts.collect`);
+    }
+  }
+  return plan;
+}
+
+export function buildPhaseSpec(phase: PlanPhase, prevOutput: string): TaskSpec {
+  const taskInput = phase.task.trim();
+  const isTaskFile = /\.ya?ml$/i.test(taskInput) && existsSync(resolve(taskInput));
+  const base: TaskSpec = isTaskFile
+    ? loadTaskSpec(taskInput)
+    : loadTaskSpec(
+        JSON.stringify({
+          version: 1,
+          title: phase.title || shortenTitle(taskInput),
+          input: { prompt: taskInput },
+          sideEffects: phase.sideEffects || 'none',
+        })
+      );
+  if (phase.cwd) {
+    base.constraints = { ...base.constraints, cwd: resolve(phase.cwd) };
+  }
+  if (phase.passOutput && prevOutput) {
+    base.input.prompt = `Previous phase output:\n${prevOutput.slice(0, 4000)}\n\nTask:\n${base.input.prompt || ''}`;
+  }
+  return loadTaskSpec(JSON.stringify(base), {
+    cwd: phase.cwd,
+    capability: phase.capability,
+    prefer: phase.prefer,
+    exclude: phase.exclude,
+    budget: phase.budget,
+    timeout: phase.timeout,
+    artifacts: Array.isArray(phase.artifacts) ? phase.artifacts : phase.artifacts?.collect,
+  });
 }
 
 export function validateSpec(spec: TaskSpec): void {
