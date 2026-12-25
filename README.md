@@ -1,0 +1,220 @@
+# agentctl
+
+> 本地 Agent 控制平面：发现、注册、路由、分发与回放本机所有异构 Agent。
+
+[![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.5-339933?logo=node.js)](https://nodejs.org/)
+[![TypeScript](https://img.shields.io/badge/TypeScript-5.7-3178C6?logo=typescript)](https://www.typescriptlang.org/)
+[![Tests](https://img.shields.io/badge/tests-24%2F24%20passing-brightgreen)](./test/)
+[![License](https://img.shields.io/badge/license-TBD-lightgrey)](./docs/DESIGN.md)
+
+**本地优先 · 零云依赖 · 无常驻进程 · 人确认后执行**
+
+---
+
+## 为什么需要它
+
+一台开发机上往往同时存在多种形态的 Agent：CLI 工具（`claude` / `opencode` / `codex` / `hermes` / `gemini`）、本地 HTTP 服务（Ollama / 路由网关 / 向量库）以及 MCP Server（stdio 与 Streamable HTTP）。它们各自独立、能力不透明、调用协议不统一，也缺少统一的执行日志与产物追踪。
+
+`agentctl` 不试图把 Agent 塞进一个万能对话接口，也不重复做模型选路或健康探针，而是补上缺失的**任务控制平面**：
+
+| 层 | 职责 | 不在本层 |
+|---|---|---|
+| 模型路由层 | 选择具体 LLM / 供应商 | 由 OmniRoute / OrcaRouter 承担 |
+| 服务探针层 | L1/L2/L3 健康探测与生命周期 | 可只读导入快照 |
+| **agentctl（本层）** | **Agent 注册表、能力画像、任务包路由、分发编排、日志与产物回放** | 不做 Agent 自由对话、不做多机协同 |
+
+## 核心能力
+
+- **多来源自动发现**：PATH/常见安装目录、MCP 配置（`~/.workbuddy/mcp.json`、`~/.claude.json`、`~/.codex/config.toml`）、已知 loopback 端口、LSH 探针快照；离线服务保留记录并标 `offline`，禁用配置标 `disabled`
+- **统一注册表**：SQLite（`node:sqlite`）持久化能力标签、健康状态、资源画像（内存/并发/冷启动）、成本等级与探活历史
+- **确定性打分路由**：可解释、离线、零 token 成本；输出完整排序、分项得分与淘汰原因，`route` 永远 dry-run
+- **三类 Adapter**：`stdio`（子进程、`{{input}}` 模板、进程组取消）、`http`（loopback 限制、OpenAI 兼容响应）、`mcp`（JSON-RPC 2.0，stdio NDJSON + Streamable HTTP，`initialize` / `tools/list` / `tools/call`）
+- **两阶段及多阶段编排**：Plan phase 级能力/超时/预算/目录/副作用/产物配置，`passOutput` 传递上一阶段 stdout，失败短路，计划汇总落盘可回放
+- **资源感知调度**：内存预算与并发槽限制，防止本机并发加载多个大模型导致 OOM
+- **全链路可观测**：每次运行留存 `stdout.log` / `stderr.log` / `timeline.jsonl` / `meta.json` 与归档产物
+
+## 架构
+
+```mermaid
+flowchart LR
+  subgraph Sources["发现源"]
+    PATH["PATH / 安装目录"]
+    CFG["MCP 配置<br/>JSON / TOML"]
+    PORT["loopback 端口"]
+    LSH["LSH 探针快照"]
+  end
+
+  subgraph Core["agentctl 控制平面"]
+    REG[("SQLite Registry")]
+    ROUTER["确定性 Router"]
+    SCHED["预算 Scheduler"]
+    DISPATCH["Plan / Dispatch"]
+    TRACE["Trace & Artifacts"]
+  end
+
+  subgraph Adapters["统一 Adapter 契约"]
+    STDIO["stdio"]
+    HTTP["http"]
+    MCP["mcp<br/>tools/list + tools/call"]
+  end
+
+  Sources --> REG
+  REG --> ROUTER --> SCHED --> DISPATCH --> TRACE
+  DISPATCH --> STDIO & HTTP & MCP
+  STDIO & HTTP & MCP --> TRACE
+```
+
+## 快速开始
+
+要求 **Node.js ≥ 22.5**（使用内置 `node:sqlite`，无需编译原生模块）。
+
+```bash
+git clone <your-fork>/agentctl.git
+cd agentctl
+npm install
+npm run build
+
+# 发现本机 Agent 并主动探活
+./dist/cli/index.js scan --probe
+
+# 查看注册表概览
+./dist/cli/index.js status
+
+# 只输出路由决策，不执行
+./dist/cli/index.js route "审查设计文档并列出问题" --capability code.read --capability doc.write
+
+# 执行单任务（含副作用时需 --yes）
+./dist/cli/index.js run task.yaml --yes
+```
+
+全局安装后可直接用 `agentctl` 命令：`npm link`。
+
+数据默认落在 `~/.local/share/agentctl/`（`registry.db`、`runs/<runId>/`、`runs/plans/`），可通过 `--data-dir` 隔离，测试均使用临时目录。
+
+## 真实演示：两阶段分发
+
+示例 `examples/two-phase-plan.yaml` 演示跨协议编排：**本机 MCP `run_code` 计算指标 → 本地 report agent 生成 Markdown 报告**。
+
+```bash
+# 1. 注册示例中的本地报告 Agent（从仓库根目录执行）
+./dist/cli/index.js agent add local-report \
+  --adapter stdio \
+  --endpoint "$(command -v node)" \
+  --args '["report-agent.mjs","-p","{{input}}"]' \
+  --capability doc.write --cost local
+
+# 2. 预览计划（dry-run）
+./dist/cli/index.js dispatch examples/two-phase-plan.yaml --dry-run
+
+# 3. 执行（阶段 2 有 writes_files 副作用，需显式确认）
+./dist/cli/index.js dispatch examples/two-phase-plan.yaml --yes
+
+# 4. 回放与查看产物
+./dist/cli/index.js plans
+./dist/cli/index.js plans show <planId>
+./dist/cli/index.js artifacts <runId>
+./dist/cli/index.js logs <runId>
+```
+
+阶段 1 通过 `mcp-claude-magpie` 的 `run_code` 输出健康指标 JSON；阶段 2 由 `passOutput: true` 接收该输出并生成 `examples/out/agentctl-dispatch-report.md`，同时归档到 `runs/<runId>/artifacts/out/agentctl-dispatch-report.md`。
+
+不带 `--yes` 执行时，阶段 2 会被 `writes_files` 安全策略拦截，计划标记 `failed` 并短路——可用于验证确认门禁。
+
+## CLI 速查
+
+| 命令 | 说明 |
+|---|---|
+| `scan [--probe] [--prune] [--dry-run]` | 发现并更新注册表 |
+| `status [agent]` | 注册表概览或单个 Agent 详情与探活历史 |
+| `agent list / show / add / edit / enable / disable / remove` | 手工注册表管理（add/edit 自动探活） |
+| `capabilities [agent]` | 能力词表与匹配 Agent |
+| `mcp tools <agent>` | 执行 MCP `tools/list` 并缓存工具清单 |
+| `mcp call <agent> <tool> --args '<json>'` | 执行 MCP `tools/call`（`isError` → 退出码 7） |
+| `route <task.yaml \| "自然语言">` | **永远 dry-run**，输出排序与分项理由 |
+| `run <task.yaml \| "自然语言">` | 路由 → 确认 → 执行 → 归档 |
+| `dispatch <plan.yaml> [--dry-run] [--yes]` | 线性多阶段编排与计划汇总 |
+| `plans` / `plans show <planId>` | 列出/回放计划与阶段结果 |
+| `logs <id>` / `history` / `artifacts <id>` | 日志、历史与产物 |
+| `lsh import <path>` | 只读导入 LSH 探针快照 |
+
+所有命令支持 `--json`。退出码：`0` 成功、`1` 通用错误、`2` 参数/校验错误、`3` 无可用 Agent、`4` 需要 `--yes`、`5` 超时、`6` 取消、`7` 上游非零退出。
+
+### Task Spec 示例
+
+```yaml
+version: 1
+title: 审阅设计文档
+input:
+  prompt: "从架构与边界角度审阅 docs/DESIGN.md"
+constraints:
+  cwd: "."
+  requiredCapabilities: ["code.read", "doc.write"]
+  maxBudgetMb: 4096
+  timeoutMs: 600000
+sideEffects: none
+artifacts:
+  collect: ["review-*.md"]
+```
+
+### Plan Spec 示例
+
+```yaml
+version: 1
+title: 两阶段任务
+phases:
+  - title: 采集
+    agent: mcp-claude-magpie
+    capability: [mcp.tools]
+    task: '{"tool":"run_code","arguments":{"code":"return 21 * 2"}}'
+  - title: 归档
+    agent: local-report
+    capability: [doc.write]
+    sideEffects: writes_files
+    passOutput: true
+    cwd: examples
+    artifacts:
+      collect: ["out/agentctl-dispatch-report.md"]
+    task: "根据上一阶段输出生成报告"
+```
+
+## 安全边界
+
+- **仅 loopback**：`http` / Streamable HTTP MCP 拒绝非 `127.0.0.1` / `localhost` / `::1` 地址
+- **不落库密钥**：MCP 配置中的 `env` 仅记录变量名白名单（`envAllowlist`），真实值运行时从进程环境读取
+- **人确认后执行**：`route` 永远 dry-run；`sideEffects` 非 `none` 的任务必须显式 `--yes`
+- **无常驻 daemon、无对外监听端口**：短生命周期 CLI 进程，状态全落本地 SQLite
+- **资源上限**：内存预算、并发槽、超时与进程组取消，避免失控子进程
+
+## 项目结构
+
+```
+src/
+  core/      types · config · ids · registry · discovery · router · scheduler · trace
+  adapters/  base · stdio · http · mcp
+  cli/       index · spec · format
+test/        单元 + mock MCP server + 真实 CLI 端到端（24 用例）
+examples/    可复现的两阶段分发演示
+docs/DESIGN.md  完整设计文档（数据模型、算法、契约、安全边界）
+```
+
+## 测试
+
+```bash
+npm test   # 先 build，再跑 node --test 全量套件
+npm run typecheck
+```
+
+24/24 用例通过，覆盖 Registry CRUD 与去重、Router 打分与硬淘汰、Scheduler 预算与并发、stdio/http/mcp 三类 Adapter（含握手超时、ENOENT、SSE、进程组取消）、CLI 端到端（扫描→路由→执行→产物归档→副作用拦截）、两阶段 dispatch 与计划回放。
+
+## 路线图
+
+| 阶段 | 状态 | 内容 |
+|---|---|---|
+| P0 | ✅ | 注册表、发现、Router、Scheduler、stdio/http Adapter、Trace、CLI |
+| P1 | ✅ | MCP Adapter（stdio/HTTP `tools/list` + `tools/call`）、`mcp` CLI、dispatch 线性编排与计划回放 |
+| P1 剩余 | 🚧 | 并发调度与内存预算收紧、TUI 日志 |
+| P2 | 📋 | 复用 Tauri 桌面壳做可视化面板、历史决策权重校准、以 MCP Server 形式对外暴露自身能力 |
+
+**明确不做**：多机分发、Agent 自由对话、自动验收判定、云端同步。
+
+详细设计见 [docs/DESIGN.md](./docs/DESIGN.md)。

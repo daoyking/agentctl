@@ -2,15 +2,15 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | Draft v0.1，待评审 |
-| 日期 | 2026-12-23 |
+| 状态 | Approved v0.1，P0/P1 已实现 |
+| 日期 | 2026-12-23（评审通过 2026-12-24） |
 | 定位 | 本机异构 Agent 的注册、能力发现、任务路由、分发与可观测性 |
 | 约束 | 本地优先、零云依赖、单用户、可解释、人确认后执行 |
 | 技术栈 | Node.js 22 + TypeScript + SQLite + YAML |
 
 ---
 
-## 0. 评审速览：需要拍板的 6 个决策
+## 0. 评审记录：6 项核心决策（已通过）
 
 | # | 决策点 | 建议默认值 | 影响 |
 |---|---|---|---|
@@ -21,7 +21,7 @@
 | D5 | 数据目录 | `~/.local/share/agentctl/`（macOS 亦可读） | 决定配置与产物路径 |
 | D6 | 桌面 UI 时机 | MVP 不做 UI；V1 复用 `zcode/agenthub` Tauri 壳 | 决定 MVP 交付面 |
 
-> 评审时只需对上表逐条给「同意 / 改为 X」，即可进入编码阶段。
+> 评审结论：D1–D6 全部同意，按上表默认实现。
 
 ---
 
@@ -290,7 +290,7 @@ input:
   files: ["docs/DESIGN.md"]             # 相对 cwd，随任务记录便于溯源
 
 constraints:
-  cwd: "/Users/jindy/Archive/WorkBuddy/agentctl"
+  cwd: "/path/to/agentctl"
   prefer: ["claude-code", "hermes"]     # 软偏好，加分不强制
   exclude: []                           # 硬排除
   requiredCapabilities: ["code.read", "doc.write"]
