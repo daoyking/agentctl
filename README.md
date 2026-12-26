@@ -5,7 +5,7 @@
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.5-339933?logo=node.js)](https://nodejs.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.7-3178C6?logo=typescript)](https://www.typescriptlang.org/)
 [![Tests](https://img.shields.io/badge/tests-24%2F24%20passing-brightgreen)](./test/)
-[![License](https://img.shields.io/badge/license-TBD-lightgrey)](./docs/DESIGN.md)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 
 **本地优先 · 零云依赖 · 无常驻进程 · 人确认后执行**
 
@@ -119,6 +119,8 @@ npm run build
 阶段 1 通过 `mcp-claude-magpie` 的 `run_code` 输出健康指标 JSON；阶段 2 由 `passOutput: true` 接收该输出并生成 `examples/out/agentctl-dispatch-report.md`，同时归档到 `runs/<runId>/artifacts/out/agentctl-dispatch-report.md`。
 
 不带 `--yes` 执行时，阶段 2 会被 `writes_files` 安全策略拦截，计划标记 `failed` 并短路——可用于验证确认门禁。
+
+> 示例中的 `mcp-claude-magpie`、`local-report` 是作者本机的注册表 ID；在其他机器上请先运行 `agentctl scan`（并用 `agent add` 注册自定义 Agent），再按 `agentctl status` 的输出替换 `agent` 字段。
 
 ## CLI 速查
 
