@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-import { existsSync, readFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { Command } from 'commander';
 import { getAdapter } from '../adapters/index.js';
 import { MCP_HANDSHAKE_TIMEOUT_MS, connectMcp, renderMcpContent, type McpClient } from '../adapters/mcp.js';
@@ -18,7 +18,14 @@ import { Scheduler } from '../core/scheduler.js';
 import { Trace } from '../core/trace.js';
 import type { AgentRecord, RouteDecision, TaskSpec } from '../core/types.js';
 import { emit, shorten, table } from './format.js';
-import { buildPhaseSpec, loadPlanSpec, loadTaskSpec, type TaskOverrides } from './spec.js';
+import {
+  buildBatchTaskSpec,
+  buildPhaseSpec,
+  loadBatchSpec,
+  loadPlanSpec,
+  loadTaskSpec,
+  type TaskOverrides,
+} from './spec.js';
 
 const EXIT = {
   OK: 0,
@@ -224,12 +231,21 @@ program
   .version('0.1.0')
   .option('--json', 'emit machine-readable JSON')
   .option('--data-dir <dir>', 'override data directory')
+  .option('--max-concurrency <n>', 'global max concurrent runs', Number)
+  .option('--mem-budget <mb>', 'global memory budget in MB', Number)
+  .option('--min-free <mb>', 'minimum free physical memory to reserve in MB', Number)
+  .option('--wait-timeout <ms>', 'resource slot wait timeout in ms', Number)
   .hook('preAction', (thisCommand) => {
     const opts = thisCommand.opts();
     jsonMode = !!opts.json;
     const dataDir = opts.dataDir ? resolve(opts.dataDir) : undefined;
     registry = new Registry(dataDir ? join(dataDir, 'registry.db') : DB_PATH);
-    scheduler = new Scheduler();
+    scheduler = new Scheduler({
+      ...(opts.maxConcurrency !== undefined ? { maxConcurrency: opts.maxConcurrency } : {}),
+      ...(opts.memBudget !== undefined ? { budgetMb: opts.memBudget } : {}),
+      ...(opts.minFree !== undefined ? { minFreeMemMb: opts.minFree } : {}),
+      ...(opts.waitTimeout !== undefined ? { waitTimeoutMs: opts.waitTimeout } : {}),
+    });
     trace = new Trace(dataDir ? join(dataDir, 'runs') : RUNS_DIR);
   });
 
@@ -321,13 +337,16 @@ program
       return acc;
     }, {});
     emit(
-      { counts, total: agents.length, budgetMb: scheduler.budgetMb, agents },
+      { counts, total: agents.length, budgetMb: scheduler.budgetMb, scheduler: scheduler.stats(), agents },
       jsonMode,
       () => {
         console.log(
           `Total ${agents.length} | online ${counts.online || 0} | offline ${counts.offline || 0} | disabled ${counts.disabled || 0} | unknown ${counts.unknown || 0} | degraded ${counts.degraded || 0}`
         );
-        console.log(`Memory budget: ${scheduler.budgetMb}MB | active: ${scheduler.activeSlots.length}`);
+        const stats = scheduler.stats();
+        console.log(
+          `Scheduler: budget ${stats.budgetMb}MB | free ${stats.freeMemMb}MB | reserved ${stats.minFreeMemMb}MB | concurrency ${stats.maxConcurrency} | active ${stats.activeCount} | queued ${stats.waiters} | peak ${stats.peakActiveCount}/${stats.peakUsedMemMb}MB`
+        );
         console.log('');
         console.log(
           table(
@@ -791,6 +810,184 @@ program
         console.log(`Summary: ${summaryPath}`);
       }
     );
+  });
+
+interface BatchTaskResult {
+  index: number;
+  title: string;
+  status: 'succeeded' | 'failed' | 'skipped';
+  taskId?: string;
+  runId?: string;
+  agentId?: string;
+  exitCode?: number;
+  artifacts: string[];
+  durationMs: number;
+  error?: string;
+}
+
+program
+  .command('batch')
+  .description('Execute multiple tasks concurrently under resource budget')
+  .argument('<batch.yaml>')
+  .option('--yes', 'confirm tasks with side effects')
+  .option('--dry-run', 'validate batch without executing')
+  .option('--fail-fast', 'cancel remaining tasks on first failure')
+  .action(async (batchPath, opts) => {
+    let batch;
+    try {
+      batch = loadBatchSpec(batchPath);
+    } catch (err) {
+      console.error(`error: ${(err as Error).message}`);
+      process.exitCode = EXIT.USAGE;
+      return;
+    }
+    const base = scheduler.stats();
+    const batchScheduler = new Scheduler({
+      budgetMb: opts.memBudget ?? batch.memBudgetMb ?? base.budgetMb,
+      maxConcurrency: opts.maxConcurrency ?? batch.concurrency ?? base.maxConcurrency,
+      minFreeMemMb: opts.minFree ?? batch.minFreeMemMb ?? base.minFreeMemMb,
+      waitTimeoutMs: opts.waitTimeout ?? batch.waitTimeoutMs ?? base.waitTimeoutMs,
+    });
+    const failFast = !!opts.failFast || !!batch.failFast;
+
+    let specs;
+    try {
+      specs = batch.tasks.map(buildBatchTaskSpec);
+    } catch (err) {
+      console.error(`error: ${(err as Error).message}`);
+      process.exitCode = EXIT.USAGE;
+      return;
+    }
+
+    const guarded = specs.find((s) => s.sideEffects !== 'none' && !opts.yes);
+    if (guarded) {
+      const msg = `batch task "${guarded.title}" has sideEffects=${guarded.sideEffects}; pass --yes to confirm execution`;
+      if (!jsonMode) console.error(`error: ${msg}`);
+      else console.log(JSON.stringify({ error: msg }, null, 2));
+      process.exitCode = EXIT.NEED_CONFIRM;
+      return;
+    }
+
+    const batchId = ulid('batch');
+    if (opts.dryRun) {
+      emit(
+        {
+          batchId,
+          dryRun: true,
+          title: batch.title || shorten(batchPath, 60),
+          scheduler: batchScheduler.stats(),
+          failFast,
+          tasks: specs.map((s, i) => ({ index: i + 1, title: s.title, sideEffects: s.sideEffects })),
+        },
+        jsonMode,
+        () => {
+          console.log(`Batch: ${batch.title || batchPath} (${specs.length} tasks)`);
+          console.log(
+            `Scheduler: budget ${batchScheduler.budgetMb}MB | concurrency ${batchScheduler.maxConcurrency} | reserved ${batchScheduler.minFreeMemMb}MB | wait ${batchScheduler.waitTimeoutMs}ms`
+          );
+          console.log(
+            table(
+              ['TASK', 'TITLE', 'SIDE_EFFECTS'],
+              specs.map((s, i) => [String(i + 1), shorten(s.title, 60), s.sideEffects])
+            )
+          );
+        }
+      );
+      return;
+    }
+
+    const previousScheduler = scheduler;
+    scheduler = batchScheduler;
+    const results: BatchTaskResult[] = new Array(specs.length);
+    let cancelled = false;
+    try {
+      await Promise.all(
+        specs.map(async (spec, i) => {
+          if (cancelled) {
+            results[i] = { index: i + 1, title: spec.title, status: 'skipped', artifacts: [], durationMs: 0 };
+            return;
+          }
+          const started = Date.now();
+          try {
+            const outcome = await executeTask(spec, { yes: !!opts.yes });
+            const wasCancelled = cancelled && outcome.error === 'cancelled';
+            results[i] = {
+              index: i + 1,
+              title: spec.title,
+              status: wasCancelled ? 'skipped' : outcome.exitCode === 0 ? 'succeeded' : 'failed',
+              taskId: outcome.taskId,
+              runId: outcome.runId,
+              agentId: outcome.agentId,
+              exitCode: outcome.exitCode,
+              artifacts: outcome.artifacts,
+              durationMs: Date.now() - started,
+              ...(wasCancelled || !outcome.error ? {} : { error: outcome.error }),
+            };
+            if (!wasCancelled && outcome.exitCode !== 0 && failFast) {
+              cancelled = true;
+              for (const slot of batchScheduler.activeSlots) batchScheduler.cancel(slot.runId);
+            }
+          } catch (err) {
+            const message = (err as Error).message;
+            const wasCancelled = cancelled && /cancelled/i.test(message);
+            results[i] = {
+              index: i + 1,
+              title: spec.title,
+              status: wasCancelled ? 'skipped' : 'failed',
+              artifacts: [],
+              durationMs: Date.now() - started,
+              ...(wasCancelled ? {} : { error: message }),
+            };
+            if (failFast && !wasCancelled) {
+              cancelled = true;
+              for (const slot of batchScheduler.activeSlots) batchScheduler.cancel(slot.runId);
+            }
+          }
+        })
+      );
+    } finally {
+      scheduler = previousScheduler;
+    }
+
+    const status = results.every((r) => r.status === 'succeeded') ? 'succeeded' : 'failed';
+    if (status === 'failed') {
+      process.exitCode = results.some((r) => r.error?.includes('timed out'))
+        ? EXIT.TIMEOUT
+        : EXIT.UPSTREAM;
+    }
+    const summaryPath = join(dirname(trace.baseDir), 'batches', `${batchId}.json`);
+    mkdirSync(dirname(summaryPath), { recursive: true });
+    const summary = {
+      batchId,
+      title: batch.title || shorten(batchPath, 60),
+      status,
+      failFast,
+      scheduler: batchScheduler.stats(),
+      tasks: results,
+      summaryPath,
+    };
+    writeFileSync(summaryPath, JSON.stringify(summary, null, 2), 'utf8');
+    emit(summary, jsonMode, () => {
+      console.log(`Batch: ${batchId} | ${status} | ${results.filter((r) => r.status === 'succeeded').length}/${results.length} tasks`);
+      console.log(
+        table(
+          ['TASK', 'STATUS', 'AGENT', 'EXIT', 'MS', 'RUN'],
+          results.map((r) => [
+            String(r.index),
+            r.status,
+            r.agentId || '-',
+            r.exitCode === undefined ? '-' : String(r.exitCode),
+            String(r.durationMs),
+            r.runId || '-',
+          ])
+        )
+      );
+      const s = batchScheduler.stats();
+      console.log(
+        `Peak concurrency: ${s.peakActiveCount}/${s.maxConcurrency} | peak memory: ${s.peakUsedMemMb}/${s.budgetMb}MB | queued: ${s.waiters}`
+      );
+      console.log(`Summary: ${summaryPath}`);
+    });
   });
 
 program

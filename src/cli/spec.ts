@@ -144,6 +144,91 @@ export function buildPhaseSpec(phase: PlanPhase, prevOutput: string): TaskSpec {
   });
 }
 
+export interface BatchTask {
+  title?: string;
+  task: string;
+  agent?: string;
+  sideEffects?: SideEffects;
+  cwd?: string;
+  capability?: string[];
+  prefer?: string[];
+  exclude?: string[];
+  budget?: number;
+  timeout?: number;
+  artifacts?: string[] | { collect?: string[] };
+}
+
+export interface BatchSpec {
+  version: number;
+  title?: string;
+  concurrency?: number;
+  memBudgetMb?: number;
+  minFreeMemMb?: number;
+  waitTimeoutMs?: number;
+  failFast?: boolean;
+  tasks: BatchTask[];
+}
+
+export function loadBatchSpec(path: string): BatchSpec {
+  const full = resolve(path);
+  if (!existsSync(full)) throw new Error(`batch not found: ${path}`);
+  const batch = YAML.parse(readFileSync(full, 'utf8')) as BatchSpec;
+  if (!batch || batch.version !== 1 || !Array.isArray(batch.tasks) || batch.tasks.length === 0) {
+    throw new Error('invalid batch: requires version 1 and non-empty tasks');
+  }
+  if (batch.concurrency !== undefined && (!Number.isInteger(batch.concurrency) || batch.concurrency < 1)) {
+    throw new Error('batch.concurrency must be a positive integer');
+  }
+  for (const key of ['memBudgetMb', 'minFreeMemMb', 'waitTimeoutMs'] as const) {
+    const val = batch[key];
+    if (val !== undefined && (!Number.isFinite(val) || val < 0)) {
+      throw new Error(`batch.${key} must be a non-negative number`);
+    }
+  }
+  for (const [index, item] of batch.tasks.entries()) {
+    if (!item || typeof item.task !== 'string' || !item.task.trim()) {
+      throw new Error(`batch task ${index + 1} requires a task string`);
+    }
+    if (item.sideEffects && !(SIDE_EFFECTS as readonly string[]).includes(item.sideEffects)) {
+      throw new Error(`batch task ${index + 1} has invalid sideEffects: ${item.sideEffects}`);
+    }
+    for (const cap of item.capability || []) {
+      if (!(CAPABILITY_VOCAB as readonly string[]).includes(cap)) {
+        throw new Error(`batch task ${index + 1} has unknown capability: ${cap}`);
+      }
+    }
+    const collect = Array.isArray(item.artifacts) ? item.artifacts : item.artifacts?.collect;
+    if (collect !== undefined && (!Array.isArray(collect) || collect.some((p) => typeof p !== 'string'))) {
+      throw new Error(`batch task ${index + 1} has invalid artifacts.collect`);
+    }
+  }
+  return batch;
+}
+
+export function buildBatchTaskSpec(item: BatchTask): TaskSpec {
+  const taskInput = item.task.trim();
+  const isTaskFile = /\.ya?ml$/i.test(taskInput) && existsSync(resolve(taskInput));
+  const base: TaskSpec = isTaskFile
+    ? loadTaskSpec(taskInput)
+    : loadTaskSpec(
+        JSON.stringify({
+          version: 1,
+          title: item.title || shortenTitle(taskInput),
+          input: { prompt: taskInput },
+          sideEffects: item.sideEffects || 'none',
+        })
+      );
+  return loadTaskSpec(JSON.stringify(base), {
+    cwd: item.cwd,
+    capability: item.capability,
+    prefer: item.prefer,
+    exclude: item.exclude,
+    budget: item.budget,
+    timeout: item.timeout,
+    artifacts: Array.isArray(item.artifacts) ? item.artifacts : item.artifacts?.collect,
+  });
+}
+
 export function validateSpec(spec: TaskSpec): void {
   if (!spec || typeof spec !== 'object') throw new Error('invalid task spec');
   if (spec.version !== 1) throw new Error(`unsupported task spec version: ${spec.version}`);

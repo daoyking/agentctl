@@ -1,0 +1,22 @@
+version: 1
+title: 并发任务分发示例（受内存预算与并发槽约束）
+concurrency: 2
+memBudgetMb: 4096
+waitTimeoutMs: 20000
+tasks:
+  - title: 计算 A
+    agent: mcp-claude-magpie
+    capability: [mcp.tools]
+    task: '{"tool":"run_code","arguments":{"code":"return 6 * 7"}}'
+  - title: 计算 B
+    agent: mcp-claude-magpie
+    capability: [mcp.tools]
+    task: '{"tool":"run_code","arguments":{"code":"return 21 * 2"}}'
+  - title: 计算 C
+    agent: mcp-claude-magpie
+    capability: [mcp.tools]
+    task: '{"tool":"run_code","arguments":{"code":"return JSON.stringify({squares:[1,2,3].map(n=>n*n)})"}}'
+  - title: 计算 D
+    agent: mcp-claude-magpie
+    capability: [mcp.tools]
+    task: '{"tool":"run_code","arguments":{"code":"return \"batch-ok\""}}'

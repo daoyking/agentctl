@@ -4,7 +4,7 @@
 
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.5-339933?logo=node.js)](https://nodejs.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.7-3178C6?logo=typescript)](https://www.typescriptlang.org/)
-[![Tests](https://img.shields.io/badge/tests-24%2F24%20passing-brightgreen)](./test/)
+[![Tests](https://img.shields.io/badge/tests-33%2F33%20passing-brightgreen)](./test/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 
 **本地优先 · 零云依赖 · 无常驻进程 · 人确认后执行**
@@ -30,7 +30,7 @@
 - **确定性打分路由**：可解释、离线、零 token 成本；输出完整排序、分项得分与淘汰原因，`route` 永远 dry-run
 - **三类 Adapter**：`stdio`（子进程、`{{input}}` 模板、进程组取消）、`http`（loopback 限制、OpenAI 兼容响应）、`mcp`（JSON-RPC 2.0，stdio NDJSON + Streamable HTTP，`initialize` / `tools/list` / `tools/call`）
 - **两阶段及多阶段编排**：Plan phase 级能力/超时/预算/目录/副作用/产物配置，`passOutput` 传递上一阶段 stdout，失败短路，计划汇总落盘可回放
-- **资源感知调度**：内存预算与并发槽限制，防止本机并发加载多个大模型导致 OOM
+- **资源感知调度**：全局/单 Agent 并发槽、内存预算、物理空闲内存底线、FIFO 等待队列与等待超时，防止本机并发加载多个大模型导致 OOM；并发批次记录峰值并发与峰值内存
 - **全链路可观测**：每次运行留存 `stdout.log` / `stderr.log` / `timeline.jsonl` / `meta.json` 与归档产物
 
 ## 架构
@@ -89,7 +89,18 @@ npm run build
 
 全局安装后可直接用 `agentctl` 命令：`npm link`。
 
-数据默认落在 `~/.local/share/agentctl/`（`registry.db`、`runs/<runId>/`、`runs/plans/`），可通过 `--data-dir` 隔离，测试均使用临时目录。
+数据默认落在 `~/.local/share/agentctl/`（`registry.db`、`runs/<runId>/`、`runs/plans/`、`runs/batches/`），可通过 `--data-dir` 隔离，测试均使用临时目录。
+
+全局资源参数（对所有命令生效，批次内也可在 YAML 中覆盖）：
+
+| 参数 | 说明 |
+|---|---|
+| `--max-concurrency <n>` | 全局最大并发运行数 |
+| `--mem-budget <mb>` | 全局内存预算（MB） |
+| `--min-free <mb>` | 物理空闲内存底线（MB）；不设则不检查 |
+| `--wait-timeout <ms>` | 等待资源槽超时（ms） |
+
+`status` 会输出当前调度器快照（预算、空闲/保留内存、并发上限、活跃/排队数、峰值并发与峰值内存）。
 
 ## 真实演示：两阶段分发
 
@@ -122,6 +133,23 @@ npm run build
 
 > 示例中的 `mcp-claude-magpie`、`local-report` 是作者本机的注册表 ID；在其他机器上请先运行 `agentctl scan`（并用 `agent add` 注册自定义 Agent），再按 `agentctl status` 的输出替换 `agent` 字段。
 
+## 真实演示：并发批次分发
+
+`batch` 将多个任务并发派发，由 `Scheduler` 统一约束并发槽与内存预算；超出的任务进入 FIFO 等待队列，超时则给出阻塞原因。汇总落盘到 `runs/batches/<batchId>.json`。
+
+```bash
+# 预览批次与调度参数
+./dist/cli/index.js batch examples/concurrent-batch.yaml --dry-run
+
+# 执行（可用全局参数覆盖 YAML 配置）
+./dist/cli/index.js batch examples/concurrent-batch.yaml --max-concurrency 2 --mem-budget 4096
+
+# 任一任务失败即取消其余活跃任务
+./dist/cli/index.js batch examples/concurrent-batch.yaml --fail-fast
+```
+
+批次中任一任务带 `sideEffects` 非 `none` 时，必须显式 `--yes` 才会执行。
+
 ## CLI 速查
 
 | 命令 | 说明 |
@@ -135,6 +163,7 @@ npm run build
 | `route <task.yaml \| "自然语言">` | **永远 dry-run**，输出排序与分项理由 |
 | `run <task.yaml \| "自然语言">` | 路由 → 确认 → 执行 → 归档 |
 | `dispatch <plan.yaml> [--dry-run] [--yes]` | 线性多阶段编排与计划汇总 |
+| `batch <batch.yaml> [--dry-run] [--yes] [--fail-fast]` | 并发批次分发、资源预算与等待队列 |
 | `plans` / `plans show <planId>` | 列出/回放计划与阶段结果 |
 | `logs <id>` / `history` / `artifacts <id>` | 日志、历史与产物 |
 | `lsh import <path>` | 只读导入 LSH 探针快照 |
@@ -179,6 +208,29 @@ phases:
     task: "根据上一阶段输出生成报告"
 ```
 
+### Batch Spec 示例
+
+```yaml
+version: 1
+title: 并发任务分发
+concurrency: 2
+memBudgetMb: 4096
+minFreeMemMb: 0
+waitTimeoutMs: 20000
+failFast: false
+tasks:
+  - title: 计算 A
+    agent: mcp-claude-magpie
+    capability: [mcp.tools]
+    task: '{"tool":"run_code","arguments":{"code":"return 6 * 7"}}'
+  - title: 计算 B
+    agent: mcp-claude-magpie
+    capability: [mcp.tools]
+    task: '{"tool":"run_code","arguments":{"code":"return 21 * 2"}}'
+```
+
+每个 task 还支持 `sideEffects` / `cwd` / `prefer` / `exclude` / `budget` / `timeout` / `artifacts`，以及直接指向另一个 Task Spec YAML 文件。
+
 ## 安全边界
 
 - **仅 loopback**：`http` / Streamable HTTP MCP 拒绝非 `127.0.0.1` / `localhost` / `::1` 地址
@@ -194,8 +246,8 @@ src/
   core/      types · config · ids · registry · discovery · router · scheduler · trace
   adapters/  base · stdio · http · mcp
   cli/       index · spec · format
-test/        单元 + mock MCP server + 真实 CLI 端到端（24 用例）
-examples/    可复现的两阶段分发演示
+test/        单元 + mock MCP server + 真实 CLI 端到端（33 用例）
+examples/    可复现的两阶段分发与并发批次演示
 docs/DESIGN.md  完整设计文档（数据模型、算法、契约、安全边界）
 ```
 
@@ -206,15 +258,15 @@ npm test   # 先 build，再跑 node --test 全量套件
 npm run typecheck
 ```
 
-24/24 用例通过，覆盖 Registry CRUD 与去重、Router 打分与硬淘汰、Scheduler 预算与并发、stdio/http/mcp 三类 Adapter（含握手超时、ENOENT、SSE、进程组取消）、CLI 端到端（扫描→路由→执行→产物归档→副作用拦截）、两阶段 dispatch 与计划回放。
+33/33 用例通过，覆盖 Registry CRUD 与去重、Router 打分与硬淘汰、Scheduler 预算/并发/FIFO 等待/超时/取消、stdio/http/mcp 三类 Adapter（含握手超时、ENOENT、SSE、进程组取消）、CLI 端到端（扫描→路由→执行→产物归档→副作用拦截）、两阶段 dispatch 与计划回放、并发 batch 与 fail-fast 取消。
 
 ## 路线图
 
 | 阶段 | 状态 | 内容 |
 |---|---|---|
 | P0 | ✅ | 注册表、发现、Router、Scheduler、stdio/http Adapter、Trace、CLI |
-| P1 | ✅ | MCP Adapter（stdio/HTTP `tools/list` + `tools/call`）、`mcp` CLI、dispatch 线性编排与计划回放 |
-| P1 剩余 | 🚧 | 并发调度与内存预算收紧、TUI 日志 |
+| P1 | ✅ | MCP Adapter（stdio/HTTP `tools/list` + `tools/call`）、`mcp` CLI、dispatch 线性编排与计划回放、并发 batch 调度（并发槽/内存预算/FIFO 等待/等待超时/峰值统计/fail-fast） |
+| P1 剩余 | 🚧 | TUI 日志、调度器压力与告警完善 |
 | P2 | 📋 | 复用 Tauri 桌面壳做可视化面板、历史决策权重校准、以 MCP Server 形式对外暴露自身能力 |
 
 **明确不做**：多机分发、Agent 自由对话、自动验收判定、云端同步。
