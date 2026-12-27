@@ -390,7 +390,8 @@ EXCLUDED
 └── config.toml                    # 全局配置（预算、已知端口、LSH 快照路径）
 ```
 
-- `agentctl logs <taskId|runId> [--follow]` 读取结构化时间线。
+- `agentctl logs <taskId|runId> [--follow] [--tui]` 读取结构化时间线，或进入交互式 TUI 日志浏览器。
+- `agentctl tui [id]` 打开左右分栏 TUI 日志浏览器（运行列表 + stdout/stderr/timeline 切换、搜索高亮、跟随尾部、定时轮询）；零第三方终端依赖，非 TTY 输出单帧静态快照，退出时恢复 raw mode 与光标。
 - `agentctl history [--json]` 查询历史运行：任务、选定 Agent、耗时、退出码、峰值内存。
 - 所有 `route` 决策落库，即使未执行，用于后续校准打分权重。
 
@@ -410,7 +411,9 @@ EXCLUDED
 | `agentctl run <task.yaml \| "自然语言">` | 路由 → 确认 → 执行 → 归档 | `--agent`（跳过路由）、`--yes`、`--cwd`、`--timeout`、`--json` |
 | `agentctl dispatch <plan.yaml>` | 线性多阶段编排，逐阶段落盘汇总并支持回放 | `--yes`、`--dry-run`、`--json` |
 | `agentctl plans` / `plans show <planId>` | 列出/查看编排计划与阶段级回放 | `--json` |
-| `agentctl logs <id>` / `history` / `artifacts <id>` | 可观测性 | `--follow`、`--json` |
+| `agentctl batch <batch.yaml>` | 并发批次分发、资源预算与 FIFO 等待队列 | `--dry-run`、`--yes`、`--fail-fast`、`--json` |
+| `agentctl tui [id]` | 交互式 TUI 日志浏览器（非 TTY 静态快照） | `--stream`、`--width`、`--height`、`--poll` |
+| `agentctl logs <id>` / `history` / `artifacts <id>` | 可观测性 | `--follow`、`--tui`、`--stream`、`--json` |
 | `agentctl lsh import <path>` | 只读导入 LSH 快照 | `--dry-run` |
 
 **Plan Spec（version 1）**：`phases[]` 每项可配置 `title`、`task`（自然语言或 task.yaml 路径）、`agent`（指定则跳过路由）、`capability`、`prefer`、`exclude`、`budget`、`timeout`、`cwd`、`sideEffects`、`passOutput`（将上一阶段 stdout 注入当前 prompt）、`artifacts`（`{collect:[...]}` 或字符串数组）。任一阶段失败即短路，`runs/plans/<planId>.json` 记录完整阶段结果，`plans show` 可回放。
@@ -448,7 +451,7 @@ EXCLUDED
 | 阶段 | 内容 | 验收标准 |
 |---|---|---|
 | **P0（MVP，本次）** | 仓库骨架、Registry DDL、Discovery（path/config/port）、`scan`、`status`、`agent` 管理、Router 打分、`route`、stdio/http Adapter、`run`、Trace/artifacts | 在本机跑 `scan` 发现 ≥8 个 CLI + ≥2 个在线服务 + ≥4 个 MCP；`route` 输出可解释排序；`run` 能真实调起一个本地 Agent 并归档日志 |
-| **P1（进行中）** | MCP Adapter 完整实现（stdio/HTTP `tools/list` + `tools/call`）、`mcp tools` / `mcp call` CLI、`dispatch` 线性编排与计划回放、`lsh import`、并发调度与内存预算收紧、TUI 日志 | **已达成**：两阶段分发（本机 MCP `run_code` 计算 → 本地 report agent 生成 Markdown 报告）真实跑通并回放，`examples/two-phase-plan.yaml` 提供可复现演示；并发 `batch` 调度（全局并发槽、内存预算、物理空闲内存底线、FIFO 等待队列、等待超时、峰值统计、fail-fast 取消）已实现，`examples/concurrent-batch.yaml` 与 `runs/batches/<batchId>.json` 汇总落盘；33/33 测试通过。剩余：TUI 日志 |
+| **P1（已完成）** | MCP Adapter 完整实现（stdio/HTTP `tools/list` + `tools/call`）、`mcp tools` / `mcp call` CLI、`dispatch` 线性编排与计划回放、`lsh import`、并发调度与内存预算收紧、TUI 日志 | **已达成**：两阶段分发（本机 MCP `run_code` 计算 → 本地 report agent 生成 Markdown 报告）真实跑通并回放，`examples/two-phase-plan.yaml` 提供可复现演示；并发 `batch` 调度（全局并发槽、内存预算、物理空闲内存底线、FIFO 等待队列、等待超时、峰值统计、fail-fast 取消）已实现，`examples/concurrent-batch.yaml` 与 `runs/batches/<batchId>.json` 汇总落盘；零依赖交互式 TUI 日志浏览器（分栏运行列表、日志流切换、搜索高亮、跟随尾部、非 TTY 静态降级）已实现；41/41 测试通过 |
 | **P2** | `agenthub` UI 接入、历史决策校准权重、策略与审批流、MCP Server 形式对外暴露自身能力 | 可在桌面端查看与触发任务 |
 
 **明确延期**：多机分发、Agent 自由对话、自动验收判定、云端同步。
@@ -471,6 +474,7 @@ agentctl/
 │   │   ├── scheduler.ts         # 预算、队列、超时
 │   │   └── trace.ts             # 日志与产物
 │   ├── adapters/                # stdio / http / mcp
+│   ├── tui/                     # app（raw mode 控制器）· render · state
 │   └── config.ts                # 默认配置与已知清单
 ├── docs/DESIGN.md
 └── test/                        # 单元测试 + mock agent 集成测试

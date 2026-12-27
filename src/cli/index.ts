@@ -17,6 +17,8 @@ import { routeTask } from '../core/router.js';
 import { Scheduler } from '../core/scheduler.js';
 import { Trace } from '../core/trace.js';
 import type { AgentRecord, RouteDecision, TaskSpec } from '../core/types.js';
+import { startTui } from '../tui/app.js';
+import type { LogStream } from '../tui/state.js';
 import { emit, shorten, table } from './format.js';
 import {
   buildBatchTaskSpec,
@@ -996,9 +998,14 @@ program
   .argument('<id>')
   .option('--stream <name>', 'stdout | stderr | timeline')
   .option('--follow', 'poll for new output')
-  .action((id, opts) => {
+  .option('--tui', 'open the interactive log viewer')
+  .action(async (id, opts) => {
     const { runId } = resolveRunId(id);
-    const stream = (opts.stream || 'stdout') as 'stdout' | 'stderr' | 'timeline';
+    const stream = (opts.stream || 'stdout') as LogStream;
+    if (opts.tui) {
+      await startTui({ trace, registry, initialRunId: runId, stream });
+      return;
+    }
     const read = () => trace.readLog(runId, stream) ?? '';
     if (opts.follow) {
       let last = '';
@@ -1024,6 +1031,42 @@ program
       return;
     }
     process.stdout.write(content);
+  });
+
+program
+  .command('tui')
+  .description('Interactive TUI log viewer for recent runs (static snapshot when not a TTY)')
+  .argument('[id]', 'task or run id to focus')
+  .option('--stream <name>', 'stdout | stderr | timeline', 'stdout')
+  .option('--width <n>', 'override terminal width', Number)
+  .option('--height <n>', 'override terminal height', Number)
+  .option('--poll <ms>', 'refresh interval in ms', Number)
+  .action(async (id, opts) => {
+    let initialRunId: string | undefined;
+    if (id) {
+      try {
+        initialRunId = resolveRunId(id).runId;
+      } catch (err) {
+        console.error(`error: ${(err as Error).message}`);
+        process.exitCode = EXIT.USAGE;
+        return;
+      }
+    }
+    const stream = opts.stream as LogStream;
+    if (!['stdout', 'stderr', 'timeline'].includes(stream)) {
+      console.error(`error: invalid stream "${stream}" (expected stdout | stderr | timeline)`);
+      process.exitCode = EXIT.USAGE;
+      return;
+    }
+    await startTui({
+      trace,
+      registry,
+      initialRunId,
+      stream,
+      ...(opts.width !== undefined ? { width: opts.width } : {}),
+      ...(opts.height !== undefined ? { height: opts.height } : {}),
+      ...(opts.poll !== undefined ? { pollMs: opts.poll } : {}),
+    });
   });
 
 program

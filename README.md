@@ -4,7 +4,7 @@
 
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.5-339933?logo=node.js)](https://nodejs.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.7-3178C6?logo=typescript)](https://www.typescriptlang.org/)
-[![Tests](https://img.shields.io/badge/tests-33%2F33%20passing-brightgreen)](./test/)
+[![Tests](https://img.shields.io/badge/tests-41%2F41%20passing-brightgreen)](./test/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 
 **本地优先 · 零云依赖 · 无常驻进程 · 人确认后执行**
@@ -31,7 +31,7 @@
 - **三类 Adapter**：`stdio`（子进程、`{{input}}` 模板、进程组取消）、`http`（loopback 限制、OpenAI 兼容响应）、`mcp`（JSON-RPC 2.0，stdio NDJSON + Streamable HTTP，`initialize` / `tools/list` / `tools/call`）
 - **两阶段及多阶段编排**：Plan phase 级能力/超时/预算/目录/副作用/产物配置，`passOutput` 传递上一阶段 stdout，失败短路，计划汇总落盘可回放
 - **资源感知调度**：全局/单 Agent 并发槽、内存预算、物理空闲内存底线、FIFO 等待队列与等待超时，防止本机并发加载多个大模型导致 OOM；并发批次记录峰值并发与峰值内存
-- **全链路可观测**：每次运行留存 `stdout.log` / `stderr.log` / `timeline.jsonl` / `meta.json` 与归档产物
+- **全链路可观测**：每次运行留存 `stdout.log` / `stderr.log` / `timeline.jsonl` / `meta.json` 与归档产物；内置零依赖交互式 TUI 日志浏览器（多流切换、搜索高亮、跟随尾部、非 TTY 自动静态降级）
 
 ## 架构
 
@@ -165,7 +165,8 @@ npm run build
 | `dispatch <plan.yaml> [--dry-run] [--yes]` | 线性多阶段编排与计划汇总 |
 | `batch <batch.yaml> [--dry-run] [--yes] [--fail-fast]` | 并发批次分发、资源预算与等待队列 |
 | `plans` / `plans show <planId>` | 列出/回放计划与阶段结果 |
-| `logs <id>` / `history` / `artifacts <id>` | 日志、历史与产物 |
+| `tui [id] [--stream <name>] [--width <n>] [--height <n>] [--poll <ms>]` | 交互式 TUI 日志浏览器（非 TTY 输出静态帧） |
+| `logs <id> [--tui]` / `history` / `artifacts <id>` | 日志、历史与产物 |
 | `lsh import <path>` | 只读导入 LSH 探针快照 |
 
 所有命令支持 `--json`。退出码：`0` 成功、`1` 通用错误、`2` 参数/校验错误、`3` 无可用 Agent、`4` 需要 `--yes`、`5` 超时、`6` 取消、`7` 上游非零退出。
@@ -231,6 +232,28 @@ tasks:
 
 每个 task 还支持 `sideEffects` / `cwd` / `prefer` / `exclude` / `budget` / `timeout` / `artifacts`，以及直接指向另一个 Task Spec YAML 文件。
 
+## 交互式 TUI 日志
+
+零第三方终端依赖（Node 原生 raw mode + ANSI），左右分栏浏览最近 50 次运行与对应日志流；自动轮询刷新，支持 `NO_COLOR`。非 TTY 环境（CI、重定向、管道）自动输出一帧静态快照，便于脚本与快照测试。
+
+```bash
+./dist/cli/index.js tui                    # 打开最近运行的日志浏览器
+./dist/cli/index.js tui <runId> --stream stderr
+./dist/cli/index.js logs <runId> --tui     # 从 logs 直接进入 TUI
+```
+
+| 按键 | 作用 |
+|---|---|
+| `↑↓` / `j` `k` | 日志上下滚动 |
+| `PgUp` / `PgDn` / `J` `K` | 整页滚动 |
+| `Home` / `End` / `g` `G` | 跳到首行 / 末行 |
+| `←→` / `Tab` / `1` `2` `3` | 切换 `stdout` / `stderr` / `timeline` |
+| `[` `]` | 切换左侧运行列表中的上/下一条 |
+| `f` | 开关跟随尾部（Follow） |
+| `/` → 输入 → `Enter` | 搜索并高亮匹配行，`n` / `N` 跳下/上一个匹配，`Esc` 取消 |
+| `r` | 立即刷新运行列表与日志 |
+| `q` / `Ctrl+C` | 退出并恢复终端光标与 raw mode |
+
 ## 安全边界
 
 - **仅 loopback**：`http` / Streamable HTTP MCP 拒绝非 `127.0.0.1` / `localhost` / `::1` 地址
@@ -246,7 +269,8 @@ src/
   core/      types · config · ids · registry · discovery · router · scheduler · trace
   adapters/  base · stdio · http · mcp
   cli/       index · spec · format
-test/        单元 + mock MCP server + 真实 CLI 端到端（33 用例）
+  tui/       app · render · state
+test/        单元 + mock MCP server + 真实 CLI 端到端（41 用例）
 examples/    可复现的两阶段分发与并发批次演示
 docs/DESIGN.md  完整设计文档（数据模型、算法、契约、安全边界）
 ```
@@ -258,15 +282,15 @@ npm test   # 先 build，再跑 node --test 全量套件
 npm run typecheck
 ```
 
-33/33 用例通过，覆盖 Registry CRUD 与去重、Router 打分与硬淘汰、Scheduler 预算/并发/FIFO 等待/超时/取消、stdio/http/mcp 三类 Adapter（含握手超时、ENOENT、SSE、进程组取消）、CLI 端到端（扫描→路由→执行→产物归档→副作用拦截）、两阶段 dispatch 与计划回放、并发 batch 与 fail-fast 取消。
+41/41 用例通过，覆盖 Registry CRUD 与去重、Router 打分与硬淘汰、Scheduler 预算/并发/FIFO 等待/超时/取消、stdio/http/mcp 三类 Adapter（含握手超时、ENOENT、SSE、进程组取消）、CLI 端到端（扫描→路由→执行→产物归档→副作用拦截）、两阶段 dispatch 与计划回放、并发 batch 与 fail-fast 取消、TUI 状态机/渲染/搜索/按键解码/交互与静态降级。
 
 ## 路线图
 
 | 阶段 | 状态 | 内容 |
 |---|---|---|
 | P0 | ✅ | 注册表、发现、Router、Scheduler、stdio/http Adapter、Trace、CLI |
-| P1 | ✅ | MCP Adapter（stdio/HTTP `tools/list` + `tools/call`）、`mcp` CLI、dispatch 线性编排与计划回放、并发 batch 调度（并发槽/内存预算/FIFO 等待/等待超时/峰值统计/fail-fast） |
-| P1 剩余 | 🚧 | TUI 日志、调度器压力与告警完善 |
+| P1 | ✅ | MCP Adapter（stdio/HTTP `tools/list` + `tools/call`）、`mcp` CLI、dispatch 线性编排与计划回放、并发 batch 调度（并发槽/内存预算/FIFO 等待/等待超时/峰值统计/fail-fast）、交互式 TUI 日志浏览器 |
+| P1 剩余 | 🚧 | 调度器压力与告警完善 |
 | P2 | 📋 | 复用 Tauri 桌面壳做可视化面板、历史决策权重校准、以 MCP Server 形式对外暴露自身能力 |
 
 **明确不做**：多机分发、Agent 自由对话、自动验收判定、云端同步。
