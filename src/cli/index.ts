@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { Command } from 'commander';
 import { getAdapter } from '../adapters/index.js';
@@ -10,11 +10,18 @@ import {
   DEFAULT_TIMEOUT_MS,
   RUNS_DIR,
 } from '../core/config.js';
+import {
+  AlertManager,
+  clampRatio,
+  loadAlertsFromJsonl,
+  type SchedulerAlert,
+} from '../core/alerts.js';
 import { discoverConfig, discoverLsh, discoverPath, discoverPorts, runDiscovery } from '../core/discovery.js';
 import { ulid } from '../core/ids.js';
 import { Registry } from '../core/registry.js';
 import { routeTask } from '../core/router.js';
 import { Scheduler } from '../core/scheduler.js';
+import { runStressTest } from '../core/stress.js';
 import { Trace } from '../core/trace.js';
 import type { AgentRecord, RouteDecision, TaskSpec } from '../core/types.js';
 import { startTui } from '../tui/app.js';
@@ -45,6 +52,21 @@ let registry: Registry;
 let scheduler: Scheduler;
 let trace: Trace;
 let jsonMode = false;
+
+function alertLogPath(): string {
+  return join(dirname(trace.baseDir), 'scheduler-alerts.jsonl');
+}
+
+function appendAlertRecord(alert: SchedulerAlert): void {
+  const file = alertLogPath();
+  mkdirSync(dirname(file), { recursive: true });
+  appendFileSync(file, JSON.stringify(alert) + '\n', 'utf8');
+}
+
+function readAlertHistory(): SchedulerAlert[] {
+  const file = alertLogPath();
+  return existsSync(file) ? loadAlertsFromJsonl(readFileSync(file, 'utf8')) : [];
+}
 
 function collect(value: string, previous: string[]): string[] {
   return [...previous, value];
@@ -237,18 +259,29 @@ program
   .option('--mem-budget <mb>', 'global memory budget in MB', Number)
   .option('--min-free <mb>', 'minimum free physical memory to reserve in MB', Number)
   .option('--wait-timeout <ms>', 'resource slot wait timeout in ms', Number)
+  .option('--warn-ratio <r>', 'pressure warning ratio (0..1)', Number)
+  .option('--critical-ratio <r>', 'pressure critical ratio (0..1)', Number)
   .hook('preAction', (thisCommand) => {
     const opts = thisCommand.opts();
     jsonMode = !!opts.json;
     const dataDir = opts.dataDir ? resolve(opts.dataDir) : undefined;
     registry = new Registry(dataDir ? join(dataDir, 'registry.db') : DB_PATH);
+    trace = new Trace(dataDir ? join(dataDir, 'runs') : RUNS_DIR);
+    const alertThresholds = {
+      ...(opts.warnRatio !== undefined ? { warnRatio: clampRatio(opts.warnRatio, 0.75) } : {}),
+      ...(opts.criticalRatio !== undefined ? { criticalRatio: clampRatio(opts.criticalRatio, 0.9) } : {}),
+    };
+    const alerts = new AlertManager({
+      thresholds: alertThresholds,
+      sink: appendAlertRecord,
+    });
     scheduler = new Scheduler({
       ...(opts.maxConcurrency !== undefined ? { maxConcurrency: opts.maxConcurrency } : {}),
       ...(opts.memBudget !== undefined ? { budgetMb: opts.memBudget } : {}),
       ...(opts.minFree !== undefined ? { minFreeMemMb: opts.minFree } : {}),
       ...(opts.waitTimeout !== undefined ? { waitTimeoutMs: opts.waitTimeout } : {}),
+      alerts,
     });
-    trace = new Trace(dataDir ? join(dataDir, 'runs') : RUNS_DIR);
   });
 
 program
@@ -348,6 +381,9 @@ program
         const stats = scheduler.stats();
         console.log(
           `Scheduler: budget ${stats.budgetMb}MB | free ${stats.freeMemMb}MB | reserved ${stats.minFreeMemMb}MB | concurrency ${stats.maxConcurrency} | active ${stats.activeCount} | queued ${stats.waiters} | peak ${stats.peakActiveCount}/${stats.peakUsedMemMb}MB`
+        );
+        console.log(
+          `Pressure: ${stats.pressure} (${(stats.pressureScore * 100).toFixed(0)}%) | rejections ${stats.rejections} | timeouts ${stats.timeouts} | alerts ${stats.alerts.total} (${stats.alerts.warning} warn / ${stats.alerts.critical} critical)`
         );
         console.log('');
         console.log(
@@ -1096,6 +1132,117 @@ program
     const { runId } = resolveRunId(id);
     const artifacts = trace.listArtifacts(runId);
     emit(artifacts, jsonMode, () => console.log(artifacts.length ? artifacts.join('\n') : '(none)'));
+  });
+
+const schedulerCmd = program.command('scheduler').description('Inspect scheduler pressure, alerts and run stress tests');
+
+function showSchedulerStatus(): void {
+  const stats = scheduler.stats();
+  const alerts = readAlertHistory();
+  emit(
+    { scheduler: stats, recentAlerts: alerts.slice(-10).reverse(), alertLog: alertLogPath() },
+    jsonMode,
+    () => {
+      console.log(
+        `Pressure: ${stats.pressure} | score ${(stats.pressureScore * 100).toFixed(0)}% | concurrency ${(stats.concurrencyRatio * 100).toFixed(0)}% (${stats.activeCount}/${stats.maxConcurrency}) | budget ${(stats.budgetRatio * 100).toFixed(0)}% (${stats.usedMemMb}/${stats.budgetMb}MB)`
+      );
+      console.log(
+        `Limits: budget ${stats.budgetMb}MB | free ${stats.freeMemMb}MB | min-free ${stats.minFreeMemMb}MB | wait-timeout ${stats.waitTimeoutMs}ms`
+      );
+      console.log(
+        `Queue: ${stats.waiters} waiting | peak ${stats.peakWaiters} | acquired ${stats.totalAcquired} | rejections ${stats.rejections} | timeouts ${stats.timeouts} | avg wait ${stats.avgWaitMs}ms`
+      );
+      console.log(
+        `Peaks: concurrency ${stats.peakActiveCount}/${stats.maxConcurrency} | memory ${stats.peakUsedMemMb}/${stats.budgetMb}MB | alerts ${stats.alerts.total} (${stats.alerts.warning} warn / ${stats.alerts.critical} critical)`
+      );
+      if (stats.pressureReasons.length) console.log(`Reasons: ${stats.pressureReasons.join('; ')}`);
+      console.log(`Alert log: ${alertLogPath()}`);
+    }
+  );
+}
+
+schedulerCmd.action(showSchedulerStatus);
+schedulerCmd
+  .command('status')
+  .description('Show scheduler pressure metrics and thresholds')
+  .action(showSchedulerStatus);
+
+schedulerCmd
+  .command('alerts')
+  .description('List persisted scheduler alerts')
+  .option('--limit <n>', 'max rows', Number, 20)
+  .option('--clear', 'clear persisted alert history')
+  .action((opts) => {
+    const file = alertLogPath();
+    if (opts.clear) {
+      if (existsSync(file)) rmSync(file);
+      emit({ cleared: true }, jsonMode, () => console.log('Alert history cleared'));
+      return;
+    }
+    const all = readAlertHistory();
+    const items = all.slice(-Math.max(0, opts.limit)).reverse();
+    emit({ total: all.length, shown: items.length, alerts: items }, jsonMode, () => {
+      if (!items.length) {
+        console.log('(no alerts)');
+        return;
+      }
+      console.log(
+        table(
+          ['TIME', 'LEVEL', 'CODE', 'MESSAGE'],
+          items.map((a) => [a.at, a.level, a.code, shorten(a.message, 80)])
+        )
+      );
+    });
+  });
+
+schedulerCmd
+  .command('stress')
+  .description('Run a deterministic synthetic stress test against the scheduler')
+  .option('--tasks <n>', 'number of synthetic tasks', Number)
+  .option('--concurrency <n>', 'global concurrency limit', Number)
+  .option('--budget <mb>', 'memory budget in MB', Number)
+  .option('--wait-timeout <ms>', 'slot wait timeout in ms', Number)
+  .option('--hold-ms <ms>', 'synthetic task hold time in ms', Number)
+  .option('--min-free <mb>', 'minimum free memory reserve in MB', Number)
+  .option('--warn-ratio <r>', 'pressure warning ratio (0..1)', Number)
+  .option('--critical-ratio <r>', 'pressure critical ratio (0..1)', Number)
+  .option('--seed <n>', 'deterministic PRNG seed', Number)
+  .action(async (opts) => {
+    // Commander resolves shared root option names at the root level, so merge both scopes.
+    const rootOpts = program.opts();
+    const warnRatio = opts.warnRatio ?? rootOpts.warnRatio;
+    const criticalRatio = opts.criticalRatio ?? rootOpts.criticalRatio;
+    if (warnRatio !== undefined && criticalRatio !== undefined && criticalRatio <= warnRatio) {
+      console.error('error: --critical-ratio must be greater than --warn-ratio');
+      process.exitCode = EXIT.USAGE;
+      return;
+    }
+    const report = await runStressTest({
+      alertSink: appendAlertRecord,
+      ...(opts.tasks !== undefined ? { tasks: opts.tasks } : {}),
+      ...(opts.concurrency !== undefined ? { concurrency: opts.concurrency } : {}),
+      ...(opts.budget !== undefined ? { budgetMb: opts.budget } : {}),
+      ...(opts.waitTimeout !== undefined ? { waitTimeoutMs: opts.waitTimeout } : {}),
+      ...(opts.holdMs !== undefined ? { holdMs: opts.holdMs } : {}),
+      ...(opts.minFree !== undefined ? { minFreeMemMb: opts.minFree } : {}),
+      ...(warnRatio !== undefined ? { warnRatio } : {}),
+      ...(criticalRatio !== undefined ? { criticalRatio } : {}),
+      ...(opts.seed !== undefined ? { seed: opts.seed } : {}),
+    });
+    emit(report, jsonMode, () => {
+      console.log(
+        `Stress: ${report.passed ? 'PASS' : 'FAIL'} | ${report.succeeded}/${report.totalTasks} succeeded | ${report.timedOut} timed out | ${report.failed} failed | ${report.durationMs}ms`
+      );
+      console.log(
+        `Peak: concurrency ${report.peakConcurrency}/${report.options.concurrency} | memory ${report.peakUsedMemMb}/${report.options.budgetMb}MB | queue ${report.peakWaiters} | avg wait ${report.avgWaitMs}ms (max ${report.maxWaitMs}ms)`
+      );
+      console.log(
+        `Pressure: ${report.finalPressure} | samples ${JSON.stringify(report.pressureSamples)} | rejections ${report.rejections}`
+      );
+      console.log(
+        `Alerts: ${report.alerts.total} (${report.alerts.warning} warn / ${report.alerts.critical} critical) | codes ${report.alertCodes.join(', ') || '-'}`
+      );
+    });
   });
 
 const plansCmd = program.command('plans').description('Inspect dispatched plan summaries');

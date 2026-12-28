@@ -4,7 +4,7 @@
 
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.5-339933?logo=node.js)](https://nodejs.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.7-3178C6?logo=typescript)](https://www.typescriptlang.org/)
-[![Tests](https://img.shields.io/badge/tests-41%2F41%20passing-brightgreen)](./test/)
+[![Tests](https://img.shields.io/badge/tests-48%2F48%20passing-brightgreen)](./test/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 
 **本地优先 · 零云依赖 · 无常驻进程 · 人确认后执行**
@@ -30,7 +30,7 @@
 - **确定性打分路由**：可解释、离线、零 token 成本；输出完整排序、分项得分与淘汰原因，`route` 永远 dry-run
 - **三类 Adapter**：`stdio`（子进程、`{{input}}` 模板、进程组取消）、`http`（loopback 限制、OpenAI 兼容响应）、`mcp`（JSON-RPC 2.0，stdio NDJSON + Streamable HTTP，`initialize` / `tools/list` / `tools/call`）
 - **两阶段及多阶段编排**：Plan phase 级能力/超时/预算/目录/副作用/产物配置，`passOutput` 传递上一阶段 stdout，失败短路，计划汇总落盘可回放
-- **资源感知调度**：全局/单 Agent 并发槽、内存预算、物理空闲内存底线、FIFO 等待队列与等待超时，防止本机并发加载多个大模型导致 OOM；并发批次记录峰值并发与峰值内存
+- **资源感知调度与压力告警**：全局/单 Agent 并发槽、内存预算、物理空闲内存底线、FIFO 等待队列与等待超时，防止本机并发加载多个大模型导致 OOM；实时压力分级（normal/warning/critical）、告警去重与级别升级、JSONL 持久化，以及可复现的确定性压测
 - **全链路可观测**：每次运行留存 `stdout.log` / `stderr.log` / `timeline.jsonl` / `meta.json` 与归档产物；内置零依赖交互式 TUI 日志浏览器（多流切换、搜索高亮、跟随尾部、非 TTY 自动静态降级）
 
 ## 架构
@@ -99,8 +99,10 @@ npm run build
 | `--mem-budget <mb>` | 全局内存预算（MB） |
 | `--min-free <mb>` | 物理空闲内存底线（MB）；不设则不检查 |
 | `--wait-timeout <ms>` | 等待资源槽超时（ms） |
+| `--warn-ratio <r>` | 压力告警阈值（0..1，默认 `0.75`） |
+| `--critical-ratio <r>` | 严重压力告警阈值（0..1，默认 `0.9`） |
 
-`status` 会输出当前调度器快照（预算、空闲/保留内存、并发上限、活跃/排队数、峰值并发与峰值内存）。
+`status` 会输出当前调度器快照（预算、空闲/保留内存、并发上限、活跃/排队数、峰值并发与峰值内存、压力等级与告警计数）。
 
 ## 真实演示：两阶段分发
 
@@ -165,6 +167,9 @@ npm run build
 | `dispatch <plan.yaml> [--dry-run] [--yes]` | 线性多阶段编排与计划汇总 |
 | `batch <batch.yaml> [--dry-run] [--yes] [--fail-fast]` | 并发批次分发、资源预算与等待队列 |
 | `plans` / `plans show <planId>` | 列出/回放计划与阶段结果 |
+| `scheduler [status]` | 调度器压力指标、阈值与告警计数 |
+| `scheduler alerts [--limit <n>] [--clear]` | 查看/清空持久化的告警历史 |
+| `scheduler stress [--tasks <n>] [--concurrency <n>] [--budget <mb>] [--wait-timeout <ms>] [--seed <n>]` | 确定性合成压测，输出压力采样、峰值、超时与告警报告 |
 | `tui [id] [--stream <name>] [--width <n>] [--height <n>] [--poll <ms>]` | 交互式 TUI 日志浏览器（非 TTY 输出静态帧） |
 | `logs <id> [--tui]` / `history` / `artifacts <id>` | 日志、历史与产物 |
 | `lsh import <path>` | 只读导入 LSH 探针快照 |
@@ -254,6 +259,24 @@ tasks:
 | `r` | 立即刷新运行列表与日志 |
 | `q` / `Ctrl+C` | 退出并恢复终端光标与 raw mode |
 
+## 调度器压力、告警与压测
+
+压力等级由 `concurrencyRatio`、`budgetRatio`、排队长度和物理空闲内存余量共同决定（默认 `warning ≥ 0.75`、`critical ≥ 0.9`；仅当显式设置 `--min-free` 时检查物理空闲内存）。告警按 `dedupeKey` 在 30 秒内去重，但 `warning → critical` 升级会立即放行；事件落盘到 `<data-dir>/scheduler-alerts.jsonl`，适配无常驻 daemon 的短生命周期 CLI。
+
+告警码：`CONCURRENCY_HIGH`、`MEMORY_BUDGET_HIGH`、`FREE_MEMORY_LOW`、`QUEUE_BACKLOG`、`SLOT_REJECTED`、`SLOT_TIMEOUT`。
+
+```bash
+./dist/cli/index.js scheduler status
+./dist/cli/index.js scheduler alerts --limit 20
+./dist/cli/index.js scheduler alerts --clear
+
+# 确定性压测：固定 seed 可复现峰值、排队、超时与告警
+./dist/cli/index.js scheduler stress --tasks 24 --concurrency 2 --budget 2048 --wait-timeout 100 --hold-ms 5
+./dist/cli/index.js scheduler stress --tasks 24 --concurrency 1 --wait-timeout 10 --hold-ms 12 --json
+```
+
+压测使用虚拟 Agent（不启动真实子进程），输出 `passed`、成功/超时/失败数、峰值并发与内存、峰值队列、平均/最大等待时长、压力采样分布与告警汇总；严重拥塞时 `passed: false`，可用于验证预算与等待超时策略是否生效。
+
 ## 安全边界
 
 - **仅 loopback**：`http` / Streamable HTTP MCP 拒绝非 `127.0.0.1` / `localhost` / `::1` 地址
@@ -266,11 +289,11 @@ tasks:
 
 ```
 src/
-  core/      types · config · ids · registry · discovery · router · scheduler · trace
+  core/      types · config · ids · registry · discovery · router · scheduler · alerts · stress · trace
   adapters/  base · stdio · http · mcp
   cli/       index · spec · format
   tui/       app · render · state
-test/        单元 + mock MCP server + 真实 CLI 端到端（41 用例）
+test/        单元 + mock MCP server + 真实 CLI 端到端（48 用例）
 examples/    可复现的两阶段分发与并发批次演示
 docs/DESIGN.md  完整设计文档（数据模型、算法、契约、安全边界）
 ```
@@ -282,7 +305,7 @@ npm test   # 先 build，再跑 node --test 全量套件
 npm run typecheck
 ```
 
-41/41 用例通过，覆盖 Registry CRUD 与去重、Router 打分与硬淘汰、Scheduler 预算/并发/FIFO 等待/超时/取消、stdio/http/mcp 三类 Adapter（含握手超时、ENOENT、SSE、进程组取消）、CLI 端到端（扫描→路由→执行→产物归档→副作用拦截）、两阶段 dispatch 与计划回放、并发 batch 与 fail-fast 取消、TUI 状态机/渲染/搜索/按键解码/交互与静态降级。
+48/48 用例通过，覆盖 Registry CRUD 与去重、Router 打分与硬淘汰、Scheduler 预算/并发/FIFO 等待/超时/取消、压力分级与告警去重/升级/持久化、确定性压测与拥塞超时、stdio/http/mcp 三类 Adapter（含握手超时、ENOENT、SSE、进程组取消）、CLI 端到端（扫描→路由→执行→产物归档→副作用拦截）、两阶段 dispatch 与计划回放、并发 batch 与 fail-fast 取消、TUI 状态机/渲染/搜索/按键解码/交互与静态降级。
 
 ## 路线图
 
@@ -290,7 +313,7 @@ npm run typecheck
 |---|---|---|
 | P0 | ✅ | 注册表、发现、Router、Scheduler、stdio/http Adapter、Trace、CLI |
 | P1 | ✅ | MCP Adapter（stdio/HTTP `tools/list` + `tools/call`）、`mcp` CLI、dispatch 线性编排与计划回放、并发 batch 调度（并发槽/内存预算/FIFO 等待/等待超时/峰值统计/fail-fast）、交互式 TUI 日志浏览器 |
-| P1 剩余 | 🚧 | 调度器压力与告警完善 |
+| P1 补完 | ✅ | 调度器压力分级、告警去重/升级/JSONL 持久化、确定性压测 CLI |
 | P2 | 📋 | 复用 Tauri 桌面壳做可视化面板、历史决策权重校准、以 MCP Server 形式对外暴露自身能力 |
 
 **明确不做**：多机分发、Agent 自由对话、自动验收判定、云端同步。

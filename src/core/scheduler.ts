@@ -1,5 +1,14 @@
 import { freemem, totalmem } from 'node:os';
 import {
+  AlertManager,
+  assessPressure,
+  type AlertCode,
+  type AlertMetrics,
+  type AlertSummary,
+  type AlertThresholds,
+  type PressureLevel,
+} from './alerts.js';
+import {
   DEFAULT_MAX_CONCURRENCY,
   DEFAULT_MEM_BUDGET_RATIO,
   DEFAULT_UNKNOWN_MEM_MB,
@@ -17,7 +26,7 @@ export interface ActiveSlot {
   controller: AbortController;
 }
 
-export interface SchedulerStats {
+export interface SchedulerStats extends AlertMetrics {
   budgetMb: number;
   physicalMemMb: number;
   freeMemMb: number;
@@ -30,6 +39,19 @@ export interface SchedulerStats {
   waiters: number;
   peakActiveCount: number;
   peakUsedMemMb: number;
+  peakWaiters: number;
+  concurrencyRatio: number;
+  budgetRatio: number;
+  freeMemRatio: number;
+  pressure: PressureLevel;
+  pressureScore: number;
+  pressureReasons: string[];
+  rejections: number;
+  timeouts: number;
+  totalAcquired: number;
+  totalWaitMs: number;
+  avgWaitMs: number;
+  alerts: AlertSummary;
 }
 
 export interface SchedulerOptions {
@@ -38,11 +60,14 @@ export interface SchedulerOptions {
   minFreeMemMb?: number;
   waitTimeoutMs?: number;
   freeMemMb?: () => number;
+  alerts?: AlertManager;
+  alertThresholds?: Partial<AlertThresholds>;
 }
 
 interface Waiter {
   runId: string;
   agent: AgentRecord;
+  createdAt: number;
   resolve: (slot: ActiveSlot) => void;
   reject: (err: Error) => void;
   timer: ReturnType<typeof setTimeout>;
@@ -58,8 +83,15 @@ export class Scheduler {
   private readonly active = new Map<string, ActiveSlot>();
   private readonly waiters: Waiter[] = [];
   private readonly readFreeMemMb: () => number;
+  readonly alerts: AlertManager;
   private peakActiveCount = 0;
   private peakUsedMemMb = 0;
+  private peakWaiters = 0;
+  private rejections = 0;
+  private timeouts = 0;
+  private totalAcquired = 0;
+  private totalWaitMs = 0;
+  private waitedCount = 0;
 
   constructor(opts: SchedulerOptions = {}) {
     const physicalMb = Math.round(totalmem() / MB);
@@ -68,6 +100,7 @@ export class Scheduler {
     this.minFreeMemMb = Math.max(0, opts.minFreeMemMb ?? 0);
     this.waitTimeoutMs = Math.max(1, opts.waitTimeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS);
     this.readFreeMemMb = opts.freeMemMb ?? (() => Math.round(freemem() / MB));
+    this.alerts = opts.alerts || new AlertManager({ thresholds: opts.alertThresholds });
   }
 
   get activeSlots(): ActiveSlot[] {
@@ -82,14 +115,35 @@ export class Scheduler {
     return Math.round(this.readFreeMemMb());
   }
 
-  stats(): SchedulerStats {
-    const free = this.freeMemMb();
+  metrics(): AlertMetrics {
+    const used = this.usedMemMb();
     return {
+      concurrencyRatio: this.active.size / Math.max(1, this.maxConcurrency),
+      budgetRatio: used / Math.max(1, this.budgetMb),
+      freeMemMb: this.freeMemMb(),
+      minFreeMemMb: this.minFreeMemMb,
+      waiters: this.waiters.length,
+      activeCount: this.active.size,
+      maxConcurrency: this.maxConcurrency,
+      usedMemMb: used,
+      budgetMb: this.budgetMb,
+    };
+  }
+
+  private observe(): void {
+    this.alerts.observe(this.metrics());
+  }
+
+  stats(): SchedulerStats {
+    const metrics = this.metrics();
+    const pressure = assessPressure(metrics, this.alerts.thresholds);
+    return {
+      ...metrics,
       budgetMb: this.budgetMb,
       physicalMemMb: Math.round(totalmem() / MB),
-      freeMemMb: free,
-      usedMemMb: this.usedMemMb(),
-      availableBudgetMb: Math.max(0, this.budgetMb - this.usedMemMb()),
+      freeMemMb: metrics.freeMemMb,
+      usedMemMb: metrics.usedMemMb,
+      availableBudgetMb: Math.max(0, this.budgetMb - metrics.usedMemMb),
       maxConcurrency: this.maxConcurrency,
       minFreeMemMb: this.minFreeMemMb,
       waitTimeoutMs: this.waitTimeoutMs,
@@ -97,6 +151,19 @@ export class Scheduler {
       waiters: this.waiters.length,
       peakActiveCount: this.peakActiveCount,
       peakUsedMemMb: this.peakUsedMemMb,
+      peakWaiters: this.peakWaiters,
+      concurrencyRatio: Number(metrics.concurrencyRatio.toFixed(4)),
+      budgetRatio: Number(metrics.budgetRatio.toFixed(4)),
+      freeMemRatio: Number((metrics.freeMemMb / Math.max(1, Math.round(totalmem() / MB))).toFixed(4)),
+      pressure: pressure.level,
+      pressureScore: Number(pressure.score.toFixed(4)),
+      pressureReasons: pressure.reasons,
+      rejections: this.rejections,
+      timeouts: this.timeouts,
+      totalAcquired: this.totalAcquired,
+      totalWaitMs: this.totalWaitMs,
+      avgWaitMs: this.waitedCount ? Math.round(this.totalWaitMs / this.waitedCount) : 0,
+      alerts: this.alerts.summary(),
     };
   }
 
@@ -112,6 +179,22 @@ export class Scheduler {
     const slotLoad = agentSlots.length / Math.max(1, this.maxConcurrency);
     return Math.min(1, Math.max(memLoad, slotLoad));
   };
+
+  private alertEvent(level: 'warning' | 'critical', code: AlertCode, message: string, dedupeKey: string): void {
+    this.alerts.emit(level, code, message, dedupeKey, this.metrics());
+  }
+
+  private reasonCategory(reason: string): string {
+    if (reason.includes('global concurrency')) return 'global';
+    if (reason.includes('agent ')) return 'agent';
+    if (reason.includes('insufficient free memory')) return 'free';
+    return 'memory';
+  }
+
+  private recordRejection(reason: string): void {
+    this.rejections++;
+    this.alertEvent('warning', 'SLOT_REJECTED', reason, `SLOT_REJECTED:${this.reasonCategory(reason)}`);
+  }
 
   canStart(agent: AgentRecord): { ok: boolean; reason?: string } {
     if (this.active.size >= this.maxConcurrency) {
@@ -141,10 +224,13 @@ export class Scheduler {
     return { ok: true };
   }
 
-  acquire(agent: AgentRecord, runId: string): ActiveSlot | null {
+  acquire(agent: AgentRecord, runId: string, opts: { silent?: boolean } = {}): ActiveSlot | null {
     if (this.active.has(runId) || this.waiters.some((w) => w.runId === runId)) return null;
     const check = this.canStart(agent);
-    if (!check.ok) return null;
+    if (!check.ok) {
+      if (!opts.silent) this.recordRejection(check.reason!);
+      return null;
+    }
     const slot: ActiveSlot = {
       runId,
       agentId: agent.id,
@@ -153,8 +239,10 @@ export class Scheduler {
       controller: new AbortController(),
     };
     this.active.set(runId, slot);
+    this.totalAcquired++;
     this.peakActiveCount = Math.max(this.peakActiveCount, this.active.size);
     this.peakUsedMemMb = Math.max(this.peakUsedMemMb, this.usedMemMb());
+    this.observe();
     return slot;
   }
 
@@ -181,12 +269,16 @@ export class Scheduler {
       const timer = setTimeout(() => {
         removeWaiter();
         const check = this.canStart(agent);
-        reject(new Error(`timed out waiting for resource slot: ${check.reason || 'unknown'}`));
+        const reason = check.reason || 'unknown';
+        this.timeouts++;
+        this.alertEvent('critical', 'SLOT_TIMEOUT', `slot wait timed out: ${reason}`, `SLOT_TIMEOUT:${this.reasonCategory(reason)}`);
+        reject(new Error(`timed out waiting for resource slot: ${reason}`));
       }, this.waitTimeoutMs);
 
       const waiter: Waiter = {
         runId,
         agent,
+        createdAt: Date.now(),
         resolve,
         reject,
         timer,
@@ -200,6 +292,8 @@ export class Scheduler {
         signal.addEventListener('abort', waiter.onAbort, { once: true });
       }
       this.waiters.push(waiter);
+      this.peakWaiters = Math.max(this.peakWaiters, this.waiters.length);
+      this.observe();
       this.drain();
     });
   }
@@ -208,20 +302,24 @@ export class Scheduler {
     const pending = [...this.waiters];
     this.waiters.length = 0;
     for (const waiter of pending) {
-      const slot = this.acquire(waiter.agent, waiter.runId);
+      const slot = this.acquire(waiter.agent, waiter.runId, { silent: true });
       if (!slot) {
         this.waiters.push(waiter);
         continue;
       }
+      this.totalWaitMs += Math.max(0, Date.now() - waiter.createdAt);
+      this.waitedCount++;
       clearTimeout(waiter.timer);
       if (waiter.signal && waiter.onAbort) waiter.signal.removeEventListener('abort', waiter.onAbort);
       waiter.resolve(slot);
     }
+    this.observe();
   }
 
   release(runId: string): void {
     this.active.delete(runId);
     this.drain();
+    this.observe();
   }
 
   cancel(runId: string): boolean {
