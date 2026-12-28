@@ -27,6 +27,7 @@ import type { AgentRecord, RouteDecision, TaskSpec } from '../core/types.js';
 import { startTui } from '../tui/app.js';
 import type { LogStream } from '../tui/state.js';
 import { emit, shorten, table } from './format.js';
+import { registerAgenthubPlatform, startUiServer } from './ui.js';
 import {
   buildBatchTaskSpec,
   buildPhaseSpec,
@@ -1299,6 +1300,53 @@ lshCmd
     emit({ imported: resolve(path), entries: health.size }, jsonMode, () =>
       console.log(`Imported ${health.size} service states from ${path}`)
     );
+  });
+
+program
+  .command('ui')
+  .description('Start local loopback web console (also embeddable as an agenthub WebView tab)')
+  .option('--port <n>', 'loopback HTTP port', Number, 4173)
+  .option('--host <host>', 'loopback host (127.0.0.1 / ::1 / localhost)', '127.0.0.1')
+  .option('--static-dir <dir>', 'override UI static assets directory')
+  .option('--open', 'open the console in default browser')
+  .option('--register-agenthub', 'register this console as a user platform in agenthub')
+  .action(async (opts) => {
+    const handle = await startUiServer({
+      registry,
+      scheduler,
+      trace,
+      port: opts.port,
+      host: opts.host,
+      ...(opts.staticDir ? { staticDir: resolve(opts.staticDir) } : {}),
+      alertSink: appendAlertRecord,
+    });
+    let agenthubConfig: string | undefined;
+    if (opts.registerAgenthub) {
+      agenthubConfig = registerAgenthubPlatform(handle.url);
+    }
+    emit({ url: handle.url, port: handle.port, agenthubConfig }, jsonMode, () => {
+      console.log(`agentctl UI listening on ${handle.url}`);
+      if (agenthubConfig) console.log(`agenthub platform registered: ${agenthubConfig}`);
+      console.log('Press Ctrl+C to stop');
+    });
+    if (opts.open) {
+      try {
+        const { spawn } = await import('node:child_process');
+        spawn('open', [handle.url], { stdio: 'ignore' }).unref();
+      } catch {
+        // ignore open failure
+      }
+    }
+    // Keep the CLI process (and SQLite registry) alive until the server is stopped.
+    await new Promise<void>((done) => {
+      const shutdown = () => {
+        process.off('SIGINT', shutdown);
+        process.off('SIGTERM', shutdown);
+        handle.close().then(done, done);
+      };
+      process.once('SIGINT', shutdown);
+      process.once('SIGTERM', shutdown);
+    });
   });
 
 program.parseAsync(process.argv).then(() => {

@@ -2,7 +2,7 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | Approved v0.1，P0/P1（含压力告警与压测）已实现 |
+| 状态 | Approved v0.1，P0/P1（含压力告警与压测）与 P2 Web 控制台已实现 |
 | 日期 | 2026-12-23（评审通过 2026-12-24） |
 | 定位 | 本机异构 Agent 的注册、能力发现、任务路由、分发与可观测性 |
 | 约束 | 本地优先、零云依赖、单用户、可解释、人确认后执行 |
@@ -456,7 +456,7 @@ EXCLUDED
 |---|---|---|
 | **P0（MVP，本次）** | 仓库骨架、Registry DDL、Discovery（path/config/port）、`scan`、`status`、`agent` 管理、Router 打分、`route`、stdio/http Adapter、`run`、Trace/artifacts | 在本机跑 `scan` 发现 ≥8 个 CLI + ≥2 个在线服务 + ≥4 个 MCP；`route` 输出可解释排序；`run` 能真实调起一个本地 Agent 并归档日志 |
 | **P1（已完成）** | MCP Adapter 完整实现（stdio/HTTP `tools/list` + `tools/call`）、`mcp tools` / `mcp call` CLI、`dispatch` 线性编排与计划回放、`lsh import`、并发调度与内存预算收紧、TUI 日志 | **已达成**：两阶段分发（本机 MCP `run_code` 计算 → 本地 report agent 生成 Markdown 报告）真实跑通并回放，`examples/two-phase-plan.yaml` 提供可复现演示；并发 `batch` 调度（全局并发槽、内存预算、物理空闲内存底线、FIFO 等待队列、等待超时、峰值统计、fail-fast 取消）已实现，`examples/concurrent-batch.yaml` 与 `runs/batches/<batchId>.json` 汇总落盘；零依赖交互式 TUI 日志浏览器（分栏运行列表、日志流切换、搜索高亮、跟随尾部、非 TTY 静态降级）已实现；调度器压力分级（normal/warning/critical）、告警去重与级别升级、JSONL 跨进程持久化、确定性压测 `scheduler stress` 已实现；48/48 测试通过 |
-| **P2** | `agenthub` UI 接入、历史决策校准权重、策略与审批流、MCP Server 形式对外暴露自身能力 | 可在桌面端查看与触发任务 |
+| **P2（进行中）** | `agenthub` UI 接入、历史决策校准权重、策略与审批流、MCP Server 形式对外暴露自身能力 | **已达成**：`agentctl ui` 本地 loopback Web 控制台（总览/调度压力/告警/Agent 注册表/路由模拟/运行日志/压测报告/计划回放），零前端构建依赖；`--register-agenthub` 幂等写入 `AgentHub/platforms.json`，由 `agenthub` Tauri WebView 标签页承载；`examples/ollama-budget-demo.mjs` 使用真实 Ollama Agent 资源画像（20480MB）完成预算/排队/超时/告警演示；53/53 测试通过。剩余：历史决策权重校准、审批流、MCP Server 暴露 |
 
 **明确延期**：多机分发、Agent 自由对话、自动验收判定、云端同步。
 
@@ -469,7 +469,7 @@ agentctl/
 ├── package.json                 # bin: agentctl -> dist/cli.js
 ├── tsconfig.json
 ├── src/
-│   ├── cli/                     # Commander 命令注册与输出格式化
+│   ├── cli/                     # Commander 命令注册、输出格式化、ui.ts（loopback HTTP 服务）
 │   ├── core/
 │   │   ├── types.ts             # Agent / TaskSpec / RunResult 类型
 │   │   ├── registry.ts          # SQLite 仓储
@@ -482,8 +482,10 @@ agentctl/
 │   ├── adapters/                # stdio / http / mcp
 │   ├── tui/                     # app（raw mode 控制器）· render · state
 │   └── config.ts                # 默认配置与已知清单
+├── ui/                          # index.html · style.css · app.js（零构建 Web 面板）
+├── examples/                    # 两阶段分发、并发批次、Ollama 预算压测演示
 ├── docs/DESIGN.md
-└── test/                        # 单元测试 + mock agent 集成测试
+└── test/                        # 单元测试 + mock agent 集成测试 + UI API 测试
 ```
 
 选型理由：TypeScript 与用户既有前端栈一致；Commander + yaml 轻量无框架负担；SQLite 单文件零运维、天然契合本地优先；不引入 LangGraph/Mastra 等重型编排框架，因为 MVP 只需要确定性的任务路由与线性执行。

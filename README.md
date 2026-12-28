@@ -4,7 +4,7 @@
 
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.5-339933?logo=node.js)](https://nodejs.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.7-3178C6?logo=typescript)](https://www.typescriptlang.org/)
-[![Tests](https://img.shields.io/badge/tests-48%2F48%20passing-brightgreen)](./test/)
+[![Tests](https://img.shields.io/badge/tests-53%2F53%20passing-brightgreen)](./test/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 
 **本地优先 · 零云依赖 · 无常驻进程 · 人确认后执行**
@@ -32,6 +32,7 @@
 - **两阶段及多阶段编排**：Plan phase 级能力/超时/预算/目录/副作用/产物配置，`passOutput` 传递上一阶段 stdout，失败短路，计划汇总落盘可回放
 - **资源感知调度与压力告警**：全局/单 Agent 并发槽、内存预算、物理空闲内存底线、FIFO 等待队列与等待超时，防止本机并发加载多个大模型导致 OOM；实时压力分级（normal/warning/critical）、告警去重与级别升级、JSONL 持久化，以及可复现的确定性压测
 - **全链路可观测**：每次运行留存 `stdout.log` / `stderr.log` / `timeline.jsonl` / `meta.json` 与归档产物；内置零依赖交互式 TUI 日志浏览器（多流切换、搜索高亮、跟随尾部、非 TTY 自动静态降级）
+- **本地 Web 控制台**：`agentctl ui` 启动 loopback 面板（总览/调度压力/告警/Agent 注册表/路由模拟/运行日志/压测报告/计划回放），零前端构建依赖，可直接作为 `agenthub` Tauri 壳的 WebView 标签页承载
 
 ## 架构
 
@@ -171,6 +172,7 @@ npm run build
 | `scheduler alerts [--limit <n>] [--clear]` | 查看/清空持久化的告警历史 |
 | `scheduler stress [--tasks <n>] [--concurrency <n>] [--budget <mb>] [--wait-timeout <ms>] [--seed <n>]` | 确定性合成压测，输出压力采样、峰值、超时与告警报告 |
 | `tui [id] [--stream <name>] [--width <n>] [--height <n>] [--poll <ms>]` | 交互式 TUI 日志浏览器（非 TTY 输出静态帧） |
+| `ui [--port <n>] [--open] [--register-agenthub]` | 启动本地 Web 控制台（仅 loopback） |
 | `logs <id> [--tui]` / `history` / `artifacts <id>` | 日志、历史与产物 |
 | `lsh import <path>` | 只读导入 LSH 探针快照 |
 
@@ -277,12 +279,38 @@ tasks:
 
 压测使用虚拟 Agent（不启动真实子进程），输出 `passed`、成功/超时/失败数、峰值并发与内存、峰值队列、平均/最大等待时长、压力采样分布与告警汇总；严重拥塞时 `passed: false`，可用于验证预算与等待超时策略是否生效。
 
+## 可视化面板（P2 · 复用 agenthub Tauri 壳）
+
+`agentctl ui` 在 `127.0.0.1:4173` 启动零构建依赖的本地控制台，前端位于 `ui/`，后端仅暴露只读快照与受控的 dry-run/压测/扫描接口：
+
+```bash
+./dist/cli/index.js ui                       # http://127.0.0.1:4173
+./dist/cli/index.js ui --port 4180 --open    # 换端口并打开浏览器
+./dist/cli/index.js ui --register-agenthub   # 注册为 agenthub WebView 标签页
+```
+
+面板包含五个视图：**总览与调度**（KPI、三维度压力条、告警时间线）、**Agent 注册表**（搜索/筛选、探针详情、确定性路由打分模拟）、**运行与日志**（stdout/stderr/timeline 切换）、**压力与告警**（预设压测、压力采样分布、历史报告回放）、**计划与批次**（结构化汇总回放）。
+
+`--register-agenthub` 会把 `http://127.0.0.1:<port>` 写入 `~/Library/Application Support/AgentHub/platforms.json`（`id: agentctl`，幂等更新），启动 `agenthub` 后即可在侧边栏「我添加的」中以独立 WebView 标签页打开，无需改动 Tauri Rust 代码或重新编译桌面壳。
+
+### 真实本机 Ollama 预算压测演示
+
+```bash
+node examples/ollama-budget-demo.mjs \
+  --tasks 8 --budget 24576 --concurrency 2 --wait-timeout 4000 --hold-ms 140
+```
+
+脚本读取注册表中 `ollama` Agent 的真实资源画像（`memEstimateMb=20480`，对应 `qwen3-coder` 30B MoE 加载占用），用 `Scheduler` + `AlertManager` 施加预算与并发约束，输出峰值、排队、等待、压力采样与告警，并把报告写入 `runs/stress/`，可在面板「压力与告警 → 已保存报告」中直接回放。
+
+- 当 `qwen3-coder:latest` 已 pull 到本机时，自动发送真实 `POST /api/generate` 推理请求（`mode=real-inference`）
+- 若模型缓存为空，则降级为 `mode=scheduler-only`（仍真实探测 `/api/tags` 与 `/api/generate`），报告中明确标注，便于在没有大模型权重时演示调度器预算保护
+
 ## 安全边界
 
 - **仅 loopback**：`http` / Streamable HTTP MCP 拒绝非 `127.0.0.1` / `localhost` / `::1` 地址
 - **不落库密钥**：MCP 配置中的 `env` 仅记录变量名白名单（`envAllowlist`），真实值运行时从进程环境读取
 - **人确认后执行**：`route` 永远 dry-run；`sideEffects` 非 `none` 的任务必须显式 `--yes`
-- **无常驻 daemon、无对外监听端口**：短生命周期 CLI 进程，状态全落本地 SQLite
+- **无常驻 daemon、无对外监听端口**：短生命周期 CLI 进程，状态全落本地 SQLite；`ui` 服务仅绑定 loopback，校验 `Host` 头、静态路径穿越与请求体上限（256KB）
 - **资源上限**：内存预算、并发槽、超时与进程组取消，避免失控子进程
 
 ## 项目结构
@@ -291,10 +319,11 @@ tasks:
 src/
   core/      types · config · ids · registry · discovery · router · scheduler · alerts · stress · trace
   adapters/  base · stdio · http · mcp
-  cli/       index · spec · format
+  cli/       index · spec · format · ui（loopback HTTP 控制台服务）
   tui/       app · render · state
-test/        单元 + mock MCP server + 真实 CLI 端到端（48 用例）
-examples/    可复现的两阶段分发与并发批次演示
+ui/          index.html · style.css · app.js（零构建 Web 面板）
+test/        单元 + mock MCP server + 真实 CLI 端到端（53 用例）
+examples/    两阶段分发、并发批次与真实 Ollama 预算压测演示
 docs/DESIGN.md  完整设计文档（数据模型、算法、契约、安全边界）
 ```
 
@@ -305,7 +334,7 @@ npm test   # 先 build，再跑 node --test 全量套件
 npm run typecheck
 ```
 
-48/48 用例通过，覆盖 Registry CRUD 与去重、Router 打分与硬淘汰、Scheduler 预算/并发/FIFO 等待/超时/取消、压力分级与告警去重/升级/持久化、确定性压测与拥塞超时、stdio/http/mcp 三类 Adapter（含握手超时、ENOENT、SSE、进程组取消）、CLI 端到端（扫描→路由→执行→产物归档→副作用拦截）、两阶段 dispatch 与计划回放、并发 batch 与 fail-fast 取消、TUI 状态机/渲染/搜索/按键解码/交互与静态降级。
+53/53 用例通过，覆盖 Registry CRUD 与去重、Router 打分与硬淘汰、Scheduler 预算/并发/FIFO 等待/超时/取消、压力分级与告警去重/升级/持久化、确定性压测与拥塞超时、stdio/http/mcp 三类 Adapter（含握手超时、ENOENT、SSE、进程组取消）、CLI 端到端（扫描→路由→执行→产物归档→副作用拦截）、两阶段 dispatch 与计划回放、并发 batch 与 fail-fast 取消、TUI 状态机/渲染/搜索/按键解码/交互与静态降级、Web 控制台 API/静态资源/路径穿越与 Host 校验/压测报告持久化/agenthub 平台注册。
 
 ## 路线图
 
@@ -314,7 +343,7 @@ npm run typecheck
 | P0 | ✅ | 注册表、发现、Router、Scheduler、stdio/http Adapter、Trace、CLI |
 | P1 | ✅ | MCP Adapter（stdio/HTTP `tools/list` + `tools/call`）、`mcp` CLI、dispatch 线性编排与计划回放、并发 batch 调度（并发槽/内存预算/FIFO 等待/等待超时/峰值统计/fail-fast）、交互式 TUI 日志浏览器 |
 | P1 补完 | ✅ | 调度器压力分级、告警去重/升级/JSONL 持久化、确定性压测 CLI |
-| P2 | 📋 | 复用 Tauri 桌面壳做可视化面板、历史决策权重校准、以 MCP Server 形式对外暴露自身能力 |
+| P2 | 🚧 | 本地 Web 控制台与 `agenthub` Tauri WebView 集成、真实 Ollama 预算压测演示已达成；剩余：历史决策权重校准、以 MCP Server 形式对外暴露自身能力 |
 
 **明确不做**：多机分发、Agent 自由对话、自动验收判定、云端同步。
 
