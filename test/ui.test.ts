@@ -31,7 +31,7 @@ test('UI serves static assets and snapshot', async () => {
     const html = await fetch(`${h.url}/`);
     assert.equal(html.status, 200);
     assert.match(html.headers.get('content-type') || '', /text\/html/);
-    assert.match(await html.text(), /agentctl · 本地 Agent 控制平面/);
+    assert.match(await html.text(), /agentctl · 本地优先 Agent 工作台/);
 
     const css = await fetch(`${h.url}/style.css`);
     assert.equal(css.status, 200);
@@ -39,7 +39,7 @@ test('UI serves static assets and snapshot', async () => {
 
     const js = await fetch(`${h.url}/app.js`);
     assert.equal(js.status, 200);
-    assert.match(await js.text(), /loadSnapshot/);
+    assert.match(await js.text(), /async function refreshAll/);
 
     const health = await (await fetch(`${h.url}/api/health`)).json();
     assert.equal(health.ok, true);

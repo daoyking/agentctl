@@ -1,549 +1,635 @@
-const state = {
-  snapshot: null,
-  view: 'overview',
-  selectedAgent: null,
-  agentDetail: null,
-  selectedRun: null,
-  logStream: 'stdout',
-  stressReport: null,
-  routeDecision: null,
-};
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 
-const VIEW_LABELS = {
-  overview: ['总览与调度', '本机 Agent 态势'],
-  agents: ['Agent 注册表', '能力发现与路由模拟'],
-  runs: ['运行与日志', '执行轨迹与输出'],
-  stress: ['压力与告警', '资源预算与确定性压测'],
-  plans: ['计划与批次', '分发回放与并发汇总'],
-};
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+}
 
-const STRESS_FIELDS = [
-  ['tasks', '任务数', 24],
-  ['concurrency', '并发槽', 4],
-  ['budgetMb', '内存预算 MB', 4096],
-  ['waitTimeoutMs', '等待超时 ms', 200],
-  ['holdMs', '单任务耗时 ms', 6],
-  ['warnRatio', '告警阈值 warn', 0.75],
-  ['criticalRatio', '告警阈值 critical', 0.9],
-  ['seed', '随机种子', 42],
-];
-
-const esc = (v) =>
-  String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const $ = (sel) => document.querySelector(sel);
-const fmtNum = (n) => (typeof n === 'number' ? n.toLocaleString('zh-CN') : '-');
-const fmtTime = (iso) => (iso ? new Date(iso).toLocaleString('zh-CN', { hour12: false }) : '-');
-const shortId = (id) => (id && id.length > 20 ? id.slice(0, 10) + '…' + id.slice(-6) : id || '-');
-
-async function api(path, options = {}) {
+async function api(path, init = {}) {
   const res = await fetch(path, {
-    headers: { 'content-type': 'application/json' },
-    ...options,
+    ...init,
+    headers: init.body ? { 'content-type': 'application/json', ...(init.headers || {}) } : init.headers,
   });
-  const type = res.headers.get('content-type') || '';
-  if (!res.ok) {
-    const msg = type.includes('json') ? (await res.json()).error : await res.text();
-    throw new Error(msg || `HTTP ${res.status}`);
-  }
-  return type.includes('json') ? res.json() : res.text();
+  const text = await res.text();
+  let data;
+  try { data = JSON.parse(text); } catch { data = text; }
+  if (!res.ok) throw new Error(typeof data === 'object' && data?.error ? data.error : `HTTP ${res.status}`);
+  return data;
 }
 
 let toastTimer;
-function toast(msg) {
+function toast(msg, isErr = false) {
   const el = $('#toast');
   el.textContent = msg;
-  el.hidden = false;
+  el.className = 'toast show' + (isErr ? ' err' : '');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => (el.hidden = true), 3200);
+  toastTimer = setTimeout(() => { el.className = 'toast'; }, 3200);
 }
 
-function badge(text, tone = '') {
-  return `<span class="badge ${tone}">${esc(text)}</span>`;
-}
-
-function healthTone(h) {
-  return h === 'online' ? 'ok' : h === 'offline' ? 'crit' : h === 'degraded' ? 'warn' : 'muted';
-}
-
-function pressureTone(p) {
-  return p === 'critical' ? 'crit' : p === 'warning' ? 'warn' : 'ok';
-}
-
-function meter(label, value, ratio) {
-  const pct = Math.max(0, Math.min(100, Math.round((ratio || 0) * 100)));
-  const tone = pct >= 90 ? 'crit' : pct >= 75 ? 'warn' : '';
-  return `<div class="meter-row">
-    <div class="meter-top"><span>${esc(label)}</span><span class="mono">${esc(value)} · ${pct}%</span></div>
-    <div class="meter-track"><div class="meter-fill ${tone}" style="width:${pct}%"></div></div>
-  </div>`;
-}
-
-// ── Overview ──────────────────────────────────────────────────────────────────
-function renderOverview() {
-  const s = state.snapshot;
-  if (!s) return;
-  const st = s.scheduler;
-  const counts = s.counts || {};
-  const kpis = [
-    { label: '已注册 Agent', value: fmtNum(s.total), foot: `online ${counts.online || 0} · offline ${counts.offline || 0} · disabled ${counts.disabled || 0}`, accent: 'var(--cyan)' },
-    { label: '调度压力', value: esc(st.pressure), foot: `综合评分 ${Math.round((st.pressureScore || 0) * 100)}% · 阈值 ${s.budgetMb}MB`, accent: st.pressure === 'critical' ? 'var(--crit)' : st.pressure === 'warning' ? 'var(--warn)' : 'var(--ok)' },
-    { label: '峰值并发 / 内存', value: `${st.peakActiveCount}/${st.maxConcurrency}`, foot: `峰值内存 ${fmtNum(st.peakUsedMemMb)} MB · 峰值队列 ${st.peakWaiters}`, accent: 'var(--indigo)' },
-    { label: '告警 / 拒绝 / 超时', value: `${st.alerts.total}/${st.rejections}/${st.timeouts}`, foot: `warn ${st.alerts.warning} · critical ${st.alerts.critical} · 总获取 ${fmtNum(st.totalAcquired)}`, accent: 'var(--warn)' },
-  ];
-  $('#kpi-grid').innerHTML = kpis
-    .map((k) => `<div class="kpi" style="--accent:${k.accent}">
-      <div class="kpi-label">${k.label}</div>
-      <div class="kpi-value">${k.value}</div>
-      <div class="kpi-foot">${esc(k.foot)}</div>
-    </div>`)
-    .join('');
-
-  $('#pressure-badge').className = `badge ${pressureTone(st.pressure)}`;
-  $('#pressure-badge').textContent = st.pressure;
-  $('#pressure-panel').innerHTML =
-    meter('并发槽占用', `${st.activeCount} / ${st.maxConcurrency}`, st.concurrencyRatio) +
-    meter('内存预算占用', `${fmtNum(st.usedMemMb)} / ${fmtNum(st.budgetMb)} MB`, st.budgetRatio) +
-    meter('物理空闲内存压力', `${fmtNum(st.freeMemMb)} MB 空闲 · 保留 ${st.minFreeMemMb} MB`, st.freeMemRatio) +
-    `<div class="stat-grid">
-      <div class="stat"><div class="stat-k">等待队列</div><div class="stat-v">${st.waiters}</div></div>
-      <div class="stat"><div class="stat-k">平均等待</div><div class="stat-v">${fmtNum(st.avgWaitMs)} ms</div></div>
-      <div class="stat"><div class="stat-k">等待超时</div><div class="stat-v">${st.timeouts}</div></div>
-      <div class="stat"><div class="stat-k">资源拒绝</div><div class="stat-v">${st.rejections}</div></div>
-      <div class="stat"><div class="stat-k">总获取次数</div><div class="stat-v">${fmtNum(st.totalAcquired)}</div></div>
-      <div class="stat"><div class="stat-k">等待超时阈值</div><div class="stat-v">${fmtNum(st.waitTimeoutMs)} ms</div></div>
-    </div>`;
-
-  const alerts = s.alerts || [];
-  $('#alert-count').textContent = `${alerts.length} 条`;
-  $('#alert-panel').innerHTML = alerts.length
-    ? `<div class="timeline">${alerts
-        .slice(-30)
-        .reverse()
-        .map(
-          (a) => `<div class="alert-item ${a.level === 'critical' ? 'crit' : ''}">
-            <div class="alert-head"><span>${esc(a.level.toUpperCase())} · ${esc(a.code)}</span><span class="muted">${fmtTime(a.at)}</span></div>
-            <div class="alert-msg">${esc(a.message)}</div>
-          </div>`
-        )
-        .join('')}</div>`
-    : '<div class="empty">暂无告警。调度器压力正常，或运行一次压测触发阈值告警。</div>';
-
-  const runs = (s.runs || []).slice(0, 8);
-  $('#recent-runs').innerHTML = runsTable(runs, true);
-}
-
-// ── Agents ────────────────────────────────────────────────────────────────────
-function renderAgentFilters() {
-  const adapters = [...new Set((state.snapshot?.agents || []).map((a) => a.adapter))].sort();
-  const sel = $('#agent-adapter');
-  const current = sel.value;
-  sel.innerHTML = '<option value="">全部 Adapter</option>' + adapters.map((a) => `<option value="${esc(a)}">${esc(a)}</option>`).join('');
-  sel.value = current;
-}
-
-function renderAgentTable() {
-  const q = ($('#agent-search').value || '').toLowerCase().trim();
-  const health = $('#agent-health').value;
-  const adapter = $('#agent-adapter').value;
-  const agents = (state.snapshot?.agents || []).filter((a) => {
-    if (health && a.health !== health) return false;
-    if (adapter && a.adapter !== adapter) return false;
-    if (q && ![a.id, a.displayName, a.endpoint, a.sourceRef, ...a.capabilities].join(' ').toLowerCase().includes(q)) return false;
-    return true;
-  });
-  $('#agent-count').textContent = `${agents.length} / ${state.snapshot?.total || 0}`;
-  $('#agent-table').innerHTML = `<table>
-    <thead><tr><th>ID</th><th>名称</th><th>Adapter</th><th>Health</th><th>能力</th><th>内存 MB</th><th>来源</th></tr></thead>
-    <tbody>${agents
-      .map(
-        (a) => `<tr class="clickable ${state.selectedAgent === a.id ? 'selected' : ''}" data-agent="${esc(a.id)}">
-          <td class="code">${esc(a.id)}</td>
-          <td>${esc(a.displayName || '-')}</td>
-          <td><span class="tag cyan">${esc(a.adapter)}</span></td>
-          <td>${badge(a.health, healthTone(a.health))}</td>
-          <td>${a.capabilities.slice(0, 3).map((c) => `<span class="tag">${esc(c)}</span>`).join('')}${a.capabilities.length > 3 ? `<span class="muted">+${a.capabilities.length - 3}</span>` : ''}</td>
-          <td class="mono">${fmtNum(a.memEstimateMb)}</td>
-          <td class="mono muted">${esc(a.source)}</td>
-        </tr>`
-      )
-      .join('') || '<tr><td colspan="7"><div class="empty">没有匹配的 Agent</div></td></tr>'}</tbody>
-  </table>`;
-  $('#agent-table').querySelectorAll('tr[data-agent]').forEach((tr) =>
-    tr.addEventListener('click', () => selectAgent(tr.dataset.agent))
-  );
-}
-
-async function selectAgent(id) {
-  state.selectedAgent = id;
-  renderAgentTable();
-  $('#agent-detail').innerHTML = '<div class="empty">加载中…</div>';
-  try {
-    const detail = await api(`/api/agents/${encodeURIComponent(id)}`);
-    state.agentDetail = detail;
-    renderAgentDetail();
-  } catch (e) {
-    $('#agent-detail').innerHTML = `<div class="empty">加载失败：${esc(e.message)}</div>`;
-  }
-}
-
-function renderAgentDetail() {
-  const d = state.agentDetail;
-  if (!d) return;
-  const a = d.agent;
-  const caps = state.snapshot?.capabilities || [];
-  $('#agent-detail').innerHTML = `
-    <div class="detail-kv">
-      <div class="k">ID</div><div class="v">${esc(a.id)}</div>
-      <div class="k">显示名</div><div class="v">${esc(a.displayName || '-')}</div>
-      <div class="k">Adapter / Source</div><div class="v">${esc(a.adapter)} · ${esc(a.source)}</div>
-      <div class="k">Endpoint</div><div class="v">${esc(a.endpoint)}</div>
-      <div class="k">Health</div><div class="v">${badge(a.health, healthTone(a.health))}</div>
-      <div class="k">Capabilities</div><div class="v">${a.capabilities.map((c) => `<span class="tag">${esc(c)}</span>`).join('') || '-'}</div>
-      <div class="k">资源画像</div><div class="v">${fmtNum(a.memEstimateMb)} MB · 并发 ${a.maxConcurrency} · 冷启动 ${a.coldStartMs} ms</div>
-      <div class="k">成本 / 优先级</div><div class="v">${esc(a.costTier)} · ${a.priority}</div>
-      <div class="k">探针 / 运行</div><div class="v">${d.probes.length} 条探针 · 最近 ${d.runs.length} 次运行</div>
-    </div>
-    <div class="route-box">
-      <h3>路由模拟（永远 dry-run）</h3>
-      <div class="form-grid">
-        <div class="field"><label>所需能力</label>
-          <select class="select" id="route-cap"><option value="">不限</option>${caps.map((c) => `<option value="${esc(c)}">${esc(c)}</option>`).join('')}</select>
-        </div>
-        <div class="field"><label>内存预算上限 MB</label><input class="input" id="route-budget" type="number" value="${a.memEstimateMb || 2048}" /></div>
-      </div>
-      <div class="form-actions">
-        <button class="btn btn-primary" id="btn-route">计算路由</button>
-        <span class="muted">按能力匹配、健康、成本、资源与负载确定性打分</span>
-      </div>
-      <div id="route-result"></div>
-    </div>`;
-  $('#btn-route').addEventListener('click', runRoute);
-  if (state.routeDecision) renderRouteDecision(state.routeDecision);
-}
-
-async function runRoute() {
-  const capability = $('#route-cap').value;
-  const budget = Number($('#route-budget').value);
-  try {
-    const decision = await api('/api/route', {
-      method: 'POST',
-      body: JSON.stringify({
-        capabilities: capability ? [capability] : [],
-        ...(budget > 0 ? { maxBudgetMb: budget } : {}),
-      }),
-    });
-    state.routeDecision = decision;
-    renderRouteDecision(decision);
-  } catch (e) {
-    $('#route-result').innerHTML = `<div class="empty">${esc(e.message)}</div>`;
-  }
-}
-
-function renderRouteDecision(d) {
-  const winner = d.selectedAgentId || '-';
-  const ranked = Array.isArray(d.ranked) ? d.ranked : [];
-  const excluded = ranked.filter((r) => r.excluded).length;
-  const top = ranked.slice(0, 8);
-  $('#route-result').innerHTML = `<div style="margin-top:12px">
-    <div class="detail-kv">
-      <div class="k">选中 Agent</div><div class="v">${esc(winner)}</div>
-      <div class="k">排除数</div><div class="v">${excluded} / ${ranked.length}</div>
-    </div>
-    <table><thead><tr><th>#</th><th>Agent</th><th>得分</th><th>依据 / 排除原因</th></tr></thead><tbody>
-      ${top
-        .map(
-          (r, i) => `<tr>
-            <td class="mono">${i + 1}</td>
-            <td class="code">${esc(r.agent?.id || '-')}</td>
-            <td class="mono">${r.excluded ? '—' : (r.score?.total ?? 0).toFixed(1)}</td>
-            <td>${
-              r.excluded
-                ? `<span class="tag crit">${esc(r.excludeReason || 'excluded')}</span>`
-                : (r.reasons || []).map((x) => `<span class="tag teal">${esc(x)}</span>`).join('')
-            }</td>
-          </tr>`
-        )
-        .join('') || '<tr><td colspan="4"><div class="empty">无可用候选</div></td></tr>'}
-    </tbody></table>
-  </div>`;
-}
-
-// ── Runs ──────────────────────────────────────────────────────────────────────
-function runsTable(runs, compact = false) {
-  if (!runs || !runs.length) return '<div class="empty">暂无运行记录。</div>';
-  return `<table>
-    <thead><tr><th>Run</th><th>Agent</th><th>Exit</th><th>耗时</th><th>峰值内存</th><th>开始时间</th></tr></thead>
-    <tbody>${runs
-      .map(
-        (r) => `<tr class="clickable ${state.selectedRun === r.id ? 'selected' : ''}" data-run="${esc(r.id)}">
-          <td class="code">${esc(shortId(r.id))}</td>
-          <td class="code">${esc(r.agentId)}</td>
-          <td>${badge(r.exitCode === 0 ? 'ok' : r.exitCode ?? 'running', r.exitCode === 0 ? 'ok' : r.exitCode == null ? '' : 'crit')}</td>
-          <td class="mono">${fmtNum(r.durationMs)} ms</td>
-          <td class="mono">${r.memPeakMb != null ? fmtNum(r.memPeakMb) + ' MB' : '-'}</td>
-          <td class="mono muted">${compact ? fmtTime(r.startedAt).slice(5) : fmtTime(r.startedAt)}</td>
-        </tr>`
-      )
-      .join('')}</tbody>
-  </table>`;
-}
-
-function renderRuns() {
-  const runs = state.snapshot?.runs || [];
-  $('#run-count').textContent = `${runs.length} 条`;
-  $('#run-table').innerHTML = runsTable(runs);
-  $('#run-table').querySelectorAll('tr[data-run]').forEach((tr) =>
-    tr.addEventListener('click', () => selectRun(tr.dataset.run))
-  );
-}
-
-async function selectRun(runId) {
-  state.selectedRun = runId;
-  renderRuns();
-  await loadLog();
-}
-
-async function loadLog() {
-  if (!state.selectedRun) return;
-  $('#log-view').textContent = '加载中…';
-  try {
-    const text = await api(`/api/logs?runId=${encodeURIComponent(state.selectedRun)}&stream=${state.logStream}`);
-    $('#log-view').textContent = text || '(空输出)';
-  } catch (e) {
-    $('#log-view').textContent = `加载失败: ${e.message}`;
-  }
-}
-
-// ── Stress ────────────────────────────────────────────────────────────────────
-const PRESETS = {
-  '轻量通过': { tasks: 12, concurrency: 3, budgetMb: 4096, waitTimeoutMs: 500, holdMs: 4 },
-  '高竞争排队': { tasks: 60, concurrency: 3, budgetMb: 2048, waitTimeoutMs: 120, holdMs: 8 },
-  '预算边界告警': { tasks: 40, concurrency: 4, budgetMb: 1024, waitTimeoutMs: 60, holdMs: 6, warnRatio: 0.6, criticalRatio: 0.8 },
+const state = {
+  view: 'workspace',
+  policy: 'local-first',
+  snapshot: null,
+  models: null,
+  providers: [],
+  sessions: [],
+  activeSession: null,
+  lastDecision: null,
+  busy: false,
+  contextOpen: true,
 };
 
-function renderStressForm() {
-  $('#stress-form').innerHTML = `<div class="form-grid">
-    ${STRESS_FIELDS.map(
-      ([key, label, def]) => `<div class="field"><label>${esc(label)}</label><input class="input" type="number" step="any" name="${key}" value="${def}" /></div>`
-    ).join('')}
-  </div>
-  <div class="form-actions">
-    <button class="btn btn-primary" id="btn-stress">运行压测</button>
-    ${Object.keys(PRESETS).map((k) => `<button class="preset" data-preset="${esc(k)}">${esc(k)}</button>`).join('')}
-  </div>`;
-  $('#btn-stress').addEventListener('click', runStress);
-  $('#stress-form').querySelectorAll('[data-preset]').forEach((btn) =>
-    btn.addEventListener('click', () => {
-      const p = PRESETS[btn.dataset.preset];
-      for (const [k, v] of Object.entries(p)) {
-        const el = $(`#stress-form [name="${k}"]`);
-        if (el) el.value = v;
-      }
-      toast(`已载入预设「${btn.dataset.preset}」`);
-    })
-  );
+function badge(text, kind = '') {
+  return `<span class="tag ${kind}">${esc(text)}</span>`;
+}
+function fmtTime(iso) {
+  if (!iso) return '-';
+  try { return new Date(iso).toLocaleString('zh-CN', { hour12: false }); } catch { return iso; }
+}
+function fmtSize(mb) {
+  return mb ? (mb >= 1024 ? `${(mb / 1024).toFixed(1)}GB` : `${mb}MB`) : '-';
+}
+function shortId(id, n = 16) {
+  return id && id.length > n ? id.slice(0, n) + '…' : id || '-';
 }
 
-function stressValues() {
-  const out = {};
-  for (const [key] of STRESS_FIELDS) {
-    const raw = $(`#stress-form [name="${key}"]`)?.value;
-    if (raw !== '' && raw !== undefined) out[key] = Number(raw);
+function setView(view) {
+  state.view = view;
+  $$('.nav-item').forEach((b) => b.classList.toggle('active', b.dataset.view === view));
+  $$('.view').forEach((v) => v.classList.toggle('active', v.id === `view-${view}`));
+  const titles = {
+    workspace: ['UNIFIED LOCAL-FIRST ENTRY', '任务工作台'],
+    agents: ['LOCAL AGENT REGISTRY', '本机 Agent'],
+    models: ['LOCAL-FIRST MODEL LAYER', '模型库与云接入'],
+    ops: ['SCHEDULER & OBSERVABILITY', '调度与运维'],
+  };
+  $('#view-eyebrow').textContent = titles[view][0];
+  $('#view-title').textContent = titles[view][1];
+  if (view === 'agents') renderAgents();
+  if (view === 'models') renderModels();
+  if (view === 'ops') renderOps();
+}
+
+async function refreshAll() {
+  const [snapshot, models, providers, sessions] = await Promise.all([
+    api('/api/snapshot'),
+    api(`/api/models?policy=${encodeURIComponent(state.policy)}`),
+    api('/api/providers'),
+    api('/api/sessions'),
+  ]);
+  state.snapshot = snapshot;
+  state.models = models;
+  state.providers = providers;
+  state.sessions = sessions;
+  renderSelectors();
+  renderSessions();
+  renderContext();
+  renderRailMeta();
+  if (state.view === 'agents') renderAgents();
+  if (state.view === 'models') renderModels();
+  if (state.view === 'ops') renderOps();
+}
+
+function renderRailMeta() {
+  const s = state.snapshot;
+  if (!s) return;
+  const localModels = state.models?.models?.filter((m) => m.local).length ?? 0;
+  const cloudModels = state.models?.models?.filter((m) => !m.local).length ?? 0;
+  $('#rail-meta').textContent = `${s.total} agents · ${localModels} 本地 / ${cloudModels} 云模型`;
+  $('#rail-status').textContent = `调度预算 ${s.budgetMb}MB`;
+}
+
+function renderSelectors() {
+  const models = state.models?.models ?? [];
+  const local = models.filter((m) => m.local);
+  const cloud = models.filter((m) => !m.local);
+  const selModel = $('#sel-model');
+  const prevModel = selModel.value;
+  const opt = (m) => `<option value="${esc(m.id)}">${esc(m.name)} · ${m.local ? '本地' : '云'}${m.sizeMb ? ` · ${fmtSize(m.sizeMb)}` : ''}${m.loaded ? ' · 已加载' : ''}</option>`;
+  selModel.innerHTML =
+    `<option value="">自动（本地优先）</option>` +
+    (local.length ? `<optgroup label="本机模型">${local.map(opt).join('')}</optgroup>` : '') +
+    (cloud.length ? `<optgroup label="云模型">${cloud.map(opt).join('')}</optgroup>` : '');
+  if ([...selModel.options].some((o) => o.value === prevModel)) selModel.value = prevModel;
+
+  const agents = (state.snapshot?.agents ?? []).filter((a) => a.enabled && a.health !== 'offline');
+  const selAgent = $('#sel-agent');
+  const prevAgent = selAgent.value;
+  selAgent.innerHTML =
+    `<option value="">自动路由（${agents.length} 可用）</option>` +
+    agents.map((a) => `<option value="${esc(a.id)}">${esc(a.displayName || a.id)} · ${esc(a.adapter)}</option>`).join('');
+  if ([...selAgent.options].some((o) => o.value === prevAgent)) selAgent.value = prevAgent;
+
+  const capSel = $('#route-capability');
+  const prevCap = capSel.value;
+  capSel.innerHTML = `<option value="">任意能力</option>` +
+    (state.snapshot?.capabilities ?? []).map((c) => `<option value="${esc(c)}">${esc(c)}</option>`).join('');
+  if (prevCap) capSel.value = prevCap;
+
+  updateComposerHint();
+}
+
+function updateComposerHint() {
+  const modelId = $('#sel-model').value;
+  const agentId = $('#sel-agent').value;
+  const mode = $('#sel-mode').value;
+  const side = $('#sel-side-effects').value;
+  const bits = [state.policy === 'local-first' ? '本地优先' : state.policy, mode === 'auto' ? '自动路由' : mode];
+  if (modelId) bits.push(`模型 ${modelId.split(':').pop()}`);
+  if (agentId) bits.push(`执行器 ${agentId}`);
+  if (side !== 'none') bits.push(`副作用 ${side}`);
+  $('#composer-hint').textContent = bits.join(' · ');
+}
+
+function renderSessions() {
+  const list = $('#session-list');
+  if (!state.sessions.length) {
+    list.innerHTML = '<div class="empty small">尚无会话，点击「新任务」开始</div>';
+    return;
   }
-  return out;
+  list.innerHTML = state.sessions.map((s) => `
+    <div class="session-item ${state.activeSession?.id === s.id ? 'active' : ''}" data-id="${esc(s.id)}">
+      <span class="session-title" title="${esc(s.title)}">${esc(s.title)}</span>
+      <button class="session-del" data-del="${esc(s.id)}" title="删除会话">×</button>
+    </div>
+  `).join('');
+  $$('.session-item', list).forEach((el) => {
+    el.addEventListener('click', async (e) => {
+      if (e.target.dataset.del) return;
+      await loadSession(el.dataset.id);
+    });
+  });
+  $$('.session-del', list).forEach((btn) => {
+    btn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      try {
+        await api(`/api/sessions/${encodeURIComponent(btn.dataset.del)}`, { method: 'DELETE' });
+        if (state.activeSession?.id === btn.dataset.del) newSession();
+        state.sessions = await api('/api/sessions');
+        renderSessions();
+        toast('会话已删除');
+      } catch (err) { toast(err.message, true); }
+    });
+  });
+}
+
+function renderMessages() {
+  const box = $('#messages');
+  const msgs = state.activeSession?.messages ?? [];
+  if (!msgs.length) {
+    box.innerHTML = `
+      <div class="welcome">
+        <div class="welcome-ico">◈</div>
+        <h2>一句话调度本机 Agent 与模型</h2>
+        <p>默认以本机 Ollama 模型为主；需要代码、文件、工具执行时自动路由到最合适的本地 Agent。云模型作为可配置兜底。</p>
+        <div class="example-chips">
+          <button class="chip" data-prompt="用简单的语言解释一下本地模型路由和云端降级的区别">解释本地模型路由</button>
+          <button class="chip" data-prompt="扫描本机所有 agent 并列出健康状态">扫描本机 Agent</button>
+          <button class="chip" data-prompt="查看当前调度器压力和最近告警">查看调度压力</button>
+        </div>
+      </div>`;
+    bindChips();
+    return;
+  }
+  box.innerHTML = msgs.map((m) => {
+    const isLocalModel = m.modelId && state.models?.models?.find((x) => x.id === m.modelId)?.local;
+    const tags = [];
+    if (m.modelId) tags.push(badge(`模型 ${m.modelId}`, isLocalModel ? 'teal' : 'warn'));
+    if (m.agentId) tags.push(badge(`执行器 ${m.agentId}`, 'indigo'));
+    if (m.mode === 'agent-dispatch') tags.push(badge('Agent 分发'));
+    else if (m.mode === 'model-inference') tags.push(badge('模型直连'));
+    if (m.durationMs != null) tags.push(badge(`${m.durationMs}ms`));
+    if (m.runId) tags.push(badge(`run ${shortId(m.runId, 12)}`));
+    if (m.error) tags.push(badge('失败', 'crit'));
+    return `<div class="msg ${esc(m.role)} ${m.error ? 'error' : ''}">
+      <div class="msg-meta">${esc(m.role === 'user' ? '你' : 'agentctl')} · ${esc(fmtTime(m.createdAt))}</div>
+      <div class="msg-bubble">${esc(m.content)}</div>
+      ${m.role === 'assistant' && tags.length ? `<div class="msg-meta">${tags.join('')}</div>` : ''}
+    </div>`;
+  }).join('');
+  box.scrollTop = box.scrollHeight;
+}
+
+function bindChips() {
+  $$('#messages .chip').forEach((c) => c.addEventListener('click', () => {
+    $('#prompt-input').value = c.dataset.prompt;
+    $('#prompt-input').focus();
+  }));
+}
+
+function newSession() {
+  state.activeSession = null;
+  renderMessages();
+  renderSessions();
+  renderContext();
+  $('#prompt-input').focus();
+}
+
+async function loadSession(id) {
+  try {
+    state.activeSession = await api(`/api/sessions/${encodeURIComponent(id)}`);
+    $('#global-policy').value = state.activeSession.policy || 'local-first';
+    state.policy = $('#global-policy').value;
+    if (state.activeSession.preferredModelId) $('#sel-model').value = state.activeSession.preferredModelId;
+    if (state.activeSession.preferredAgentId) $('#sel-agent').value = state.activeSession.preferredAgentId;
+    $('#sel-mode').value = state.activeSession.mode || 'auto';
+    updateComposerHint();
+    renderMessages();
+    renderSessions();
+  } catch (err) { toast(err.message, true); }
+}
+
+async function send() {
+  if (state.busy) return;
+  const input = $('#prompt-input');
+  const prompt = input.value.trim();
+  if (!prompt) return;
+  const side = $('#sel-side-effects').value;
+  if (side !== 'none' && !confirm(`此任务声明副作用为 ${side}，确认执行？`)) return;
+
+  state.busy = true;
+  $('#btn-send').disabled = true;
+  $('#btn-send').textContent = '执行中…';
+  input.value = '';
+  if (!state.activeSession) {
+    state.activeSession = {
+      id: 'pending',
+      title: prompt.slice(0, 42),
+      messages: [],
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      policy: state.policy,
+      mode: $('#sel-mode').value,
+    };
+  }
+  state.activeSession.messages.push({
+    id: 'pending-user', role: 'user', content: prompt, createdAt: new Date().toISOString(),
+  });
+  renderMessages();
+
+  try {
+    const body = {
+      prompt,
+      ...(state.activeSession.id !== 'pending' ? { sessionId: state.activeSession.id } : {}),
+      mode: $('#sel-mode').value,
+      policy: state.policy,
+      sideEffects: side,
+      ...($('#sel-model').value ? { modelId: $('#sel-model').value } : {}),
+      ...($('#sel-agent').value ? { agentId: $('#sel-agent').value } : {}),
+    };
+    const result = await api('/api/chat', { method: 'POST', body: JSON.stringify(body) });
+    state.activeSession = result.session;
+    state.lastDecision = {
+      modelDecision: result.modelDecision,
+      agentDecision: result.agentDecision,
+      executionMode: result.executionMode,
+      fallbackUsed: result.fallbackUsed,
+    };
+    renderContext();
+    await refreshAll();
+    renderMessages();
+  } catch (err) {
+    state.activeSession.messages.push({
+      id: 'pending-err', role: 'assistant', content: `执行失败：${err.message}`,
+      createdAt: new Date().toISOString(), error: err.message,
+    });
+    renderMessages();
+    toast(err.message, true);
+  } finally {
+    state.busy = false;
+    $('#btn-send').disabled = false;
+    $('#btn-send').textContent = '发送 ↵';
+    input.focus();
+  }
+}
+
+function renderContext() {
+  const models = state.models?.models ?? [];
+  const local = models.filter((m) => m.local);
+  const cloud = models.filter((m) => !m.local);
+  const selected = state.models?.decision?.selected;
+  $('#ctx-models').innerHTML = `
+    <div class="kv"><span class="k">本机模型</span><span class="v">${local.length}</span></div>
+    <div class="kv"><span class="k">云模型</span><span class="v">${cloud.length}</span></div>
+    <div class="kv"><span class="k">默认选中</span><span class="v">${esc(selected?.name || '无可用模型')}</span></div>
+    <div class="kv"><span class="k">策略</span><span class="v">${esc(state.policy)}</span></div>
+    ${state.models?.decision?.fallbackUsed ? '<div style="margin-top:6px">' + badge('已降级云模型', 'warn') + '</div>' : ''}
+    ${local.length ? `<div style="margin-top:8px">${local.slice(0, 4).map((m) => badge(`${m.name}${m.loaded ? ' · 已加载' : ''}`, 'teal')).join('')}</div>` : '<div class="empty small">本机 Ollama 暂无模型，可配置云模型兜底</div>'}
+  `;
+
+  const d = state.lastDecision;
+  if (!d) {
+    $('#ctx-decision').innerHTML = '<div class="empty small">发送任务后显示模型与 Agent 打分</div>';
+  } else {
+    const md = d.modelDecision;
+    const ad = d.agentDecision;
+    const top = (md?.ranked ?? []).filter((r) => !r.excluded).slice(0, 3);
+    $('#ctx-decision').innerHTML = `
+      <div class="kv"><span class="k">执行路径</span><span class="v">${esc(d.executionMode)}</span></div>
+      <div class="kv"><span class="k">选中模型</span><span class="v">${esc(md?.selected?.id || '-')}</span></div>
+      <div class="kv"><span class="k">选中 Agent</span><span class="v">${esc(ad?.selectedAgentId || '-')}</span></div>
+      <div class="kv"><span class="k">模型依据</span><span class="v">${esc(md?.reason || '-')}</span></div>
+      ${top.length ? `<div style="margin-top:8px">${top.map((r) => badge(`${r.model.name} ${r.score}`, r.model.local ? 'teal' : 'warn')).join('')}</div>` : ''}
+    `;
+  }
+
+  const s = state.snapshot?.scheduler;
+  if (s) {
+    const ratio = Math.round((s.pressureRatio ?? (s.maxConcurrency ? s.activeCount / s.maxConcurrency : 0)) * 100);
+    $('#ctx-scheduler').innerHTML = `
+      <div class="kv"><span class="k">压力等级</span><span class="v">${esc(s.pressure || 'normal')}</span></div>
+      <div class="bar ${s.pressure === 'critical' ? 'crit' : s.pressure === 'warning' ? 'warn' : ''}"><span style="width:${Math.min(100, ratio)}%"></span></div>
+      <div class="kv"><span class="k">并发 / 上限</span><span class="v">${s.activeCount} / ${s.maxConcurrency}</span></div>
+      <div class="kv"><span class="k">预算使用</span><span class="v">${s.usedMemMb} / ${s.budgetMb} MB</span></div>
+      <div class="kv"><span class="k">排队 / 拒绝</span><span class="v">${s.waiters} / ${s.rejections ?? 0}</span></div>
+    `;
+  }
+  const alerts = (state.snapshot?.alerts ?? []).slice(-4).reverse();
+  $('#ctx-alerts').innerHTML = alerts.length
+    ? alerts.map((a) => `<div class="alert-item">${badge(a.level || 'warning', a.level === 'critical' ? 'crit' : 'warn')} <span class="code">${esc(a.code || a.type || '')}</span><div class="muted">${esc(a.message || '')}</div></div>`).join('')
+    : '<div class="empty small">无告警</div>';
+}
+
+/* ---- Agents view ---- */
+function renderAgents() {
+  const agents = state.snapshot?.agents ?? [];
+  const filter = ($('#agent-filter').value || '').toLowerCase();
+  const list = agents.filter((a) => !filter || `${a.id} ${a.displayName} ${a.capabilities?.join(' ')}`.toLowerCase().includes(filter));
+  const online = agents.filter((a) => a.health === 'online').length;
+  $('#agent-stats').innerHTML = `
+    <div class="stat"><div class="n">${agents.length}</div><div class="l">已发现 Agent</div></div>
+    <div class="stat"><div class="n">${online}</div><div class="l">在线</div></div>
+    <div class="stat"><div class="n">${agents.filter((a) => a.adapter === 'mcp').length}</div><div class="l">MCP Server</div></div>
+    <div class="stat"><div class="n">${agents.filter((a) => a.costTier === 'local').length}</div><div class="l">本地成本档</div></div>
+  `;
+  $('#agent-table').innerHTML = list.map((a) => `
+    <tr>
+      <td class="code">${esc(a.id)}<div class="muted" style="font-size:11px">${esc(a.displayName || '')}</div></td>
+      <td>${badge(a.adapter, a.adapter === 'mcp' ? 'indigo' : '')}</td>
+      <td>${badge(a.health, a.health === 'online' ? 'ok' : a.health === 'offline' ? 'crit' : 'warn')}</td>
+      <td>${(a.capabilities || []).map((c) => badge(c)).join('')}</td>
+      <td class="mono">${a.memEstimateMb}MB</td>
+      <td class="mono">${a.maxConcurrency}</td>
+      <td class="code muted">${esc(a.endpoint)}</td>
+      <td><button class="btn ghost tiny" data-pick-agent="${esc(a.id)}">选用</button></td>
+    </tr>
+  `).join('') || '<tr><td colspan="8"><div class="empty">无匹配 Agent</div></td></tr>';
+  $$('[data-pick-agent]').forEach((b) => b.addEventListener('click', () => {
+    $('#sel-agent').value = b.dataset.pickAgent;
+    updateComposerHint();
+    setView('workspace');
+    toast(`已选用执行器 ${b.dataset.pickAgent}`);
+  }));
+}
+
+async function simulateRoute() {
+  try {
+    const caps = $('#route-capability').value ? [$('#route-capability').value] : [];
+    const d = await api('/api/route', {
+      method: 'POST',
+      body: JSON.stringify({
+        title: $('#route-prompt').value || 'UI dry-run route',
+        capability: caps[0],
+        capabilities: caps,
+      }),
+    });
+    const ranked = (d.ranked || []).slice(0, 8);
+    $('#route-result').innerHTML = `
+      <div class="detail-kv">
+        <div class="k">选中 Agent</div><div class="v">${esc(d.selectedAgentId || '-')}</div>
+        <div class="k">候选 / 排除</div><div class="v">${ranked.length} / ${(d.ranked || []).filter((r) => r.excluded).length}</div>
+      </div>
+      <div class="table-wrap"><table><thead><tr><th>#</th><th>Agent</th><th>总分</th><th>依据</th></tr></thead><tbody>
+        ${ranked.map((r, i) => `<tr>
+          <td class="mono">${i + 1}</td>
+          <td class="code">${esc(r.agent?.id || '')}</td>
+          <td class="mono">${typeof r.score?.total === 'number' ? r.score.total.toFixed(1) : '-'}</td>
+          <td>${(r.reasons || []).map((x) => badge(x)).join('')}${r.excludeReason ? badge(r.excludeReason, 'crit') : ''}</td>
+        </tr>`).join('') || '<tr><td colspan="4"><div class="empty">无候选</div></td></tr>'}
+      </tbody></table></div>`;
+  } catch (err) { toast(err.message, true); }
+}
+
+/* ---- Models view ---- */
+function renderModels() {
+  const models = state.models?.models ?? [];
+  const providers = state.models?.providers ?? [];
+  const local = models.filter((m) => m.local);
+  const cloud = models.filter((m) => !m.local);
+  $('#model-stats').innerHTML = `
+    <div class="stat"><div class="n">${local.length}</div><div class="l">本机模型</div></div>
+    <div class="stat"><div class="n">${cloud.length}</div><div class="l">云模型</div></div>
+    <div class="stat"><div class="n">${providers.filter((p) => p.health === 'online').length}/${providers.length}</div><div class="l">在线 Provider</div></div>
+    <div class="stat"><div class="n">${esc(state.policy)}</div><div class="l">调度策略</div></div>
+  `;
+  $('#model-table').innerHTML = models.map((m) => `
+    <tr>
+      <td class="code">${esc(m.id)}</td>
+      <td>${badge(m.local ? '本地' : '云端', m.local ? 'teal' : 'warn')} ${badge(m.providerName)}</td>
+      <td>${badge(m.health, m.health === 'online' ? 'ok' : 'crit')}</td>
+      <td>${m.loaded ? badge('已加载', 'ok') : '<span class="muted">-</span>'}</td>
+      <td class="mono">${fmtSize(m.sizeMb)}</td>
+      <td>${m.capabilities.map((c) => badge(c)).join('')}</td>
+      <td class="mono">${m.priority}</td>
+    </tr>`).join('') || '<tr><td colspan="7"><div class="empty">暂无可用模型。本机 Ollama 在线但无模型权重；可在下方配置云模型 Provider，或 pull 本地模型。</div></td></tr>';
+
+  $('#provider-table').innerHTML = providers.map((p) => `
+    <tr>
+      <td class="code">${esc(p.id)}<div class="muted" style="font-size:11px">${esc(p.displayName)}</div></td>
+      <td>${badge(p.kind)}</td>
+      <td>${badge(p.local ? '本地' : '云端', p.local ? 'teal' : 'indigo')}</td>
+      <td class="code muted">${esc(p.baseUrl)}</td>
+      <td>${badge(p.enabled ? p.health : 'disabled', p.health === 'online' && p.enabled ? 'ok' : 'warn')}</td>
+      <td class="mono">${p.modelCount}</td>
+      <td>${p.hasApiKey ? badge('已配置', 'ok') : '<span class="muted">-</span>'}</td>
+      <td>${p.id !== 'ollama' && p.id !== 'llamacpp' ? `<button class="btn ghost tiny danger" data-del-provider="${esc(p.id)}">删除</button>` : ''}</td>
+    </tr>`).join('');
+  $$('[data-del-provider]').forEach((b) => b.addEventListener('click', async () => {
+    try {
+      state.providers = await api(`/api/providers/${encodeURIComponent(b.dataset.delProvider)}`, { method: 'DELETE' });
+      await refreshAll();
+      toast('Provider 已删除');
+    } catch (err) { toast(err.message, true); }
+  }));
+}
+
+async function submitProvider(e) {
+  e.preventDefault();
+  const f = e.target;
+  const data = Object.fromEntries(new FormData(f).entries());
+  data.models = (data.models || '').split(',').map((s) => s.trim()).filter(Boolean);
+  data.priority = Number(data.priority || 60);
+  if (!data.apiKey) delete data.apiKey;
+  try {
+    state.providers = await api('/api/providers', { method: 'POST', body: JSON.stringify(data) });
+    f.reset();
+    await refreshAll();
+    toast(`Provider ${data.id} 已保存`);
+  } catch (err) { toast(err.message, true); }
+}
+
+/* ---- Ops view ---- */
+function renderOps() {
+  const s = state.snapshot;
+  if (!s) return;
+  const sch = s.scheduler;
+  $('#ops-scheduler').innerHTML = `
+    <div class="stat-strip">
+      <div class="stat"><div class="n">${esc(sch.pressure || 'normal')}</div><div class="l">压力等级</div></div>
+      <div class="stat"><div class="n">${sch.activeCount}/${sch.maxConcurrency}</div><div class="l">并发 / 上限</div></div>
+      <div class="stat"><div class="n">${sch.waiters}</div><div class="l">等待队列</div></div>
+      <div class="stat"><div class="n">${sch.peakActiveCount}</div><div class="l">峰值并发</div></div>
+      <div class="stat"><div class="n">${sch.usedMemMb}/${sch.budgetMb}</div><div class="l">预算 MB</div></div>
+      <div class="stat"><div class="n">${sch.rejections ?? 0}/${sch.timeouts ?? 0}</div><div class="l">拒绝 / 超时</div></div>
+    </div>
+    <pre class="json-view">${esc(JSON.stringify(sch, null, 2))}</pre>`;
+
+  const alerts = (s.alerts || []).slice(-20).reverse();
+  $('#ops-alerts').innerHTML = alerts.length
+    ? alerts.map((a) => `<div class="alert-item">
+        ${badge(a.level || 'warning', a.level === 'critical' ? 'crit' : 'warn')}
+        <span class="code">${esc(a.code || a.type || '')}</span>
+        <span class="muted">${esc(fmtTime(a.at || a.createdAt))}</span>
+        <div>${esc(a.message || '')}</div></div>`).join('')
+    : '<div class="empty small">暂无告警</div>';
+
+  const runs = (s.runs || []).slice(0, 20);
+  $('#ops-runs').innerHTML = runs.length
+    ? `<div class="table-wrap"><table><thead><tr><th>Run</th><th>Agent</th><th>退出码</th><th>耗时</th><th></th></tr></thead><tbody>
+        ${runs.map((r) => `<tr class="clickable" data-run="${esc(r.id)}">
+          <td class="code">${esc(shortId(r.id, 16))}</td>
+          <td class="code">${esc(r.agentId)}</td>
+          <td class="mono">${badge(r.exitCode === 0 ? 'ok' : 'crit', r.exitCode === 0 ? 'ok' : 'crit')}${esc(r.exitCode ?? '-')}</td>
+          <td class="mono">${r.durationMs ?? '-'}ms</td>
+          <td><button class="btn ghost tiny" data-run-log="${esc(r.id)}">日志</button></td>
+        </tr>`).join('')}</tbody></table></div>`
+    : '<div class="empty small">暂无运行记录</div>';
+  $$('[data-run-log], [data-run]').forEach((el) => el.addEventListener('click', async () => {
+    const runId = el.dataset.runLog || el.dataset.run;
+    try {
+      const text = await api(`/api/logs?runId=${encodeURIComponent(runId)}&stream=stdout`);
+      $('#log-title').textContent = `run ${runId}`;
+      $('#ops-log').textContent = text || '(空输出)';
+    } catch (err) { toast(err.message, true); }
+  }));
+
+  const renderSummaryList = (items, target, endpoint) => {
+    if (!items?.length) { $(target).innerHTML = '<div class="empty small">暂无记录</div>'; return; }
+    $(target).innerHTML = items.slice(0, 12).map((it) => `
+      <div class="list-item clickable" data-open="${endpoint}/${encodeURIComponent(it.id)}">
+        <span class="code">${esc(shortId(it.id, 18))}</span>
+        <span class="muted">${esc(fmtTime(it.generatedAt || it.createdAt || it.startedAt))}</span>
+        ${it.mode ? badge(it.mode, 'indigo') : ''}
+        ${it.passed === false || it.status === 'failed' ? badge('failed', 'crit') : ''}
+      </div>`).join('');
+    $$(`${target} [data-open]`).forEach((el) => el.addEventListener('click', async () => {
+      try {
+        const data = await api(el.dataset.open);
+        $('#json-view')?.remove();
+        const pre = document.createElement('pre');
+        pre.id = 'json-view'; pre.className = 'json-view'; pre.textContent = JSON.stringify(data, null, 2);
+        el.parentElement.appendChild(pre);
+      } catch (err) { toast(err.message, true); }
+    }));
+  };
+  renderSummaryList(s.plans, '#ops-plans', '/api/plans');
+  renderSummaryList(s.batches, '#ops-batches', '/api/batches');
+  renderSummaryList(s.stressReports, '#ops-reports', '/api/stress-reports');
 }
 
 async function runStress() {
-  const btn = $('#btn-stress');
-  btn.disabled = true;
-  btn.textContent = '运行中…';
   try {
-    const { report } = await api('/api/stress', {
-      method: 'POST',
-      body: JSON.stringify(stressValues()),
-    });
-    state.stressReport = report;
-    renderStressReport(report);
-    toast(`压测完成：${report.succeeded}/${report.totalTasks} 成功 · ${report.alerts.total} 条告警`);
-    await loadSnapshot({ quiet: true });
-  } catch (e) {
-    toast(`压测失败：${e.message}`);
-  } finally {
-    btn.disabled = false;
-    btn.textContent = '运行压测';
-  }
+    const body = {
+      tasks: Number($('#st-tasks').value),
+      concurrency: Number($('#st-concurrency').value),
+      budgetMb: Number($('#st-budget').value),
+      waitTimeoutMs: Number($('#st-wait').value),
+      holdMs: Number($('#st-hold').value),
+    };
+    const out = await api('/api/stress', { method: 'POST', body: JSON.stringify(body) });
+    const r = out.report;
+    $('#stress-result').innerHTML = `
+      <div class="stat-strip">
+        <div class="stat"><div class="n">${r.succeeded}/${r.total}</div><div class="l">成功 / 总数</div></div>
+        <div class="stat"><div class="n">${r.timedOut}</div><div class="l">等待超时</div></div>
+        <div class="stat"><div class="n">${r.peakActive}</div><div class="l">峰值并发</div></div>
+        <div class="stat"><div class="n">${r.peakQueue}</div><div class="l">峰值队列</div></div>
+        <div class="stat"><div class="n">${r.alerts?.total ?? 0}</div><div class="l">告警数</div></div>
+      </div>
+      <pre class="json-view">${esc(JSON.stringify(r, null, 2))}</pre>`;
+    await refreshAll();
+    toast('压测完成，报告已保存');
+  } catch (err) { toast(err.message, true); }
 }
 
-function renderStressReport(r) {
-  const badgeTone = r.passed ? 'ok' : 'crit';
-  $('#stress-status').className = `badge ${badgeTone}`;
-  $('#stress-status').textContent = r.passed ? 'PASSED' : 'DEGRADED';
-  const ps = r.pressureSamples || {};
-  const totalSamples = Math.max(1, (ps.normal || 0) + (ps.warning || 0) + (ps.critical || 0));
-  const bar = (name, key, tone = '') => {
-    const v = ps[key] || 0;
-    const h = Math.max(4, Math.round((v / totalSamples) * 70));
-    return `<div class="pbar-wrap"><div class="pbar ${tone}" style="height:${h}px"></div><div class="pbar-val">${v}</div><div class="pbar-label">${name}</div></div>`;
-  };
-  $('#stress-report').innerHTML = `
-    <div class="report-grid">
-      <div class="stat"><div class="stat-k">成功 / 总任务</div><div class="stat-v">${r.succeeded} / ${r.totalTasks}</div></div>
-      <div class="stat"><div class="stat-k">超时 / 失败</div><div class="stat-v">${r.timedOut} / ${r.failed}</div></div>
-      <div class="stat"><div class="stat-k">峰值并发</div><div class="stat-v">${r.peakConcurrency} / ${r.options.concurrency}</div></div>
-      <div class="stat"><div class="stat-k">峰值内存</div><div class="stat-v">${fmtNum(r.peakUsedMemMb)} MB</div></div>
-      <div class="stat"><div class="stat-k">峰值队列</div><div class="stat-v">${r.peakWaiters}</div></div>
-      <div class="stat"><div class="stat-k">平均 / 最大等待</div><div class="stat-v">${fmtNum(r.avgWaitMs)} / ${fmtNum(r.maxWaitMs)} ms</div></div>
-      <div class="stat"><div class="stat-k">资源拒绝</div><div class="stat-v">${r.rejections}</div></div>
-      <div class="stat"><div class="stat-k">告警总数</div><div class="stat-v">${r.alerts.total} (${r.alerts.warning}W / ${r.alerts.critical}C)</div></div>
-    </div>
-    <div class="muted" style="font-size:11px;margin-bottom:4px">压力采样分布（${totalSamples} 次 · ${r.durationMs}ms）</div>
-    <div class="pressure-bars">${bar('normal', 'normal')}${bar('warning', 'warning', 'warn')}${bar('critical', 'critical', 'crit')}</div>
-    <div class="detail-kv" style="margin-top:14px">
-      <div class="k">告警码</div><div class="v">${(r.alertCodes || []).map((c) => `<span class="tag warn">${esc(c)}</span>`).join('') || '-'}</div>
-      <div class="k">预算 / 超时</div><div class="v">${r.options.budgetMb} MB · ${r.options.waitTimeoutMs} ms · seed ${r.options.seed}</div>
-    </div>`;
-}
-
-function renderStressHistory() {
-  const list = state.snapshot?.stressReports || [];
-  $('#stress-history').innerHTML = `<table>
-    <thead><tr><th>报告 ID</th><th>任务</th><th>并发</th><th>预算 MB</th><th>成功</th><th>超时</th><th>告警</th><th>压力分布 (N/W/C)</th></tr></thead>
-    <tbody>${list
-      .map((r) => {
-        const ps = r.pressureSamples || {};
-        return `<tr class="clickable" data-report="${esc(r.id)}">
-          <td class="code">${esc(r.id)}</td><td class="mono">${r.options?.tasks ?? r.totalTasks ?? '-'}</td>
-          <td class="mono">${r.options?.concurrency ?? '-'}</td><td class="mono">${r.options?.budgetMb ?? '-'}</td>
-          <td class="mono">${r.succeeded ?? '-'}</td><td class="mono">${r.timedOut ?? '-'}</td>
-          <td class="mono">${r.alerts?.total ?? '-'}</td>
-          <td class="mono">${ps.normal ?? 0}/${ps.warning ?? 0}/${ps.critical ?? 0}</td>
-        </tr>`;
-      })
-      .join('') || '<tr><td colspan="8"><div class="empty">暂无已保存的压测报告</div></td></tr>'}</tbody>
-  </table>`;
-  $('#stress-history').querySelectorAll('tr[data-report]').forEach((tr) =>
-    tr.addEventListener('click', async () => {
-      try {
-        const data = await api(`/api/stress-reports/${encodeURIComponent(tr.dataset.report)}`);
-        renderStressReport(data.report ?? data);
-        toast(`已载入 ${tr.dataset.report}`);
-      } catch (e) {
-        toast(`加载失败：${e.message}`);
-      }
-    })
-  );
-}
-
-// ── Plans / Batches ───────────────────────────────────────────────────────────
-function renderPlans() {
-  const plans = state.snapshot?.plans || [];
-  const batches = state.snapshot?.batches || [];
-  $('#plan-count').textContent = `${plans.length} 个`;
-  $('#batch-count').textContent = `${batches.length} 个`;
-  $('#plan-table').innerHTML = `<table>
-    <thead><tr><th>Plan ID</th><th>标题</th><th>阶段</th><th>创建时间</th></tr></thead>
-    <tbody>${plans
-      .map(
-        (p) => `<tr class="clickable" data-json='${esc(JSON.stringify({ type: 'plan', id: p.id }))}'>
-          <td class="code">${esc(shortId(p.id))}</td><td>${esc(p.title)}</td>
-          <td class="mono">${p.phases}</td><td class="mono muted">${fmtTime(p.createdAt)}</td>
-        </tr>`
-      )
-      .join('') || '<tr><td colspan="4"><div class="empty">暂无分发计划</div></td></tr>'}</tbody>
-  </table>`;
-  $('#batch-table').innerHTML = `<table>
-    <thead><tr><th>Batch ID</th><th>状态</th><th>成功 / 总数</th><th>峰值</th></tr></thead>
-    <tbody>${batches
-      .map(
-        (b) => `<tr class="clickable" data-json='${esc(JSON.stringify({ type: 'batch', id: b.id }))}'>
-          <td class="code">${esc(shortId(b.id))}</td>
-          <td>${badge(b.status || (b.passed === false ? 'failed' : 'passed'), b.status === 'failed' || b.passed === false ? 'crit' : 'ok')}</td>
-          <td class="mono">${b.succeeded ?? '-'} / ${b.total ?? b.tasks ?? '-'}</td>
-          <td class="mono">${b.peakActiveCount ?? '-'} / ${b.peakUsedMemMb ?? '-'} MB</td>
-        </tr>`
-      )
-      .join('') || '<tr><td colspan="4"><div class="empty">暂无并发批次</div></td></tr>'}</tbody>
-  </table>`;
-  document.querySelectorAll('#view-plans tr[data-json]').forEach((tr) =>
-    tr.addEventListener('click', async () => {
-      const meta = JSON.parse(tr.dataset.json);
-      try {
-        const data = await api(`/api/${meta.type === 'plan' ? 'plans' : 'batches'}/${encodeURIComponent(meta.id)}`);
-        $('#json-view').textContent = JSON.stringify(data, null, 2);
-      } catch (e) {
-        $('#json-view').textContent = `加载失败：${e.message}`;
-      }
-    })
-  );
-}
-
-// ── Shell ─────────────────────────────────────────────────────────────────────
-function switchView(view) {
-  state.view = view;
-  document.querySelectorAll('.nav-item').forEach((b) => b.classList.toggle('active', b.dataset.view === view));
-  document.querySelectorAll('.view').forEach((v) => v.classList.toggle('active', v.id === `view-${view}`));
-  const [label, title] = VIEW_LABELS[view] || [view, view];
-  $('#view-label').textContent = label;
-  $('#view-title').textContent = title;
-}
-
-async function loadSnapshot({ quiet = false } = {}) {
-  try {
-    state.snapshot = await api('/api/snapshot');
-    $('#updated-at').textContent = `更新 ${new Date(state.snapshot.generatedAt).toLocaleTimeString('zh-CN', { hour12: false })}`;
-    renderOverview();
-    renderAgentFilters();
-    renderAgentTable();
-    if (state.selectedAgent && state.agentDetail) renderAgentDetail();
-    renderRuns();
-    if (state.selectedRun) await loadLog();
-    renderStressHistory();
-    renderPlans();
-    if (!quiet) toast('数据已刷新');
-  } catch (e) {
-    if (!quiet) toast(`刷新失败：${e.message}`);
-  }
-}
-
-async function doScan() {
-  const btn = $('#btn-scan');
-  btn.disabled = true;
-  btn.textContent = '扫描中…';
-  try {
-    const r = await api('/api/scan', { method: 'POST', body: '{}' });
-    toast(`扫描完成：+${r.diff?.added?.length || 0} 新增 · ~${r.diff?.changed?.length || 0} 变更`);
-    await loadSnapshot({ quiet: true });
-  } catch (e) {
-    toast(`扫描失败：${e.message}`);
-  } finally {
-    btn.disabled = false;
-    btn.textContent = '重新扫描';
-  }
-}
-
-function bind() {
-  $('#nav').addEventListener('click', (e) => {
-    const btn = e.target.closest('.nav-item');
-    if (btn) switchView(btn.dataset.view);
+function bindGlobal() {
+  $$('.nav-item').forEach((b) => b.addEventListener('click', () => setView(b.dataset.view)));
+  $('#btn-new-session').addEventListener('click', newSession);
+  $('#global-policy').addEventListener('change', async (e) => {
+    state.policy = e.target.value;
+    updateComposerHint();
+    try {
+      state.models = await api(`/api/models?policy=${encodeURIComponent(state.policy)}`);
+      renderSelectors();
+      renderContext();
+      if (state.view === 'models') renderModels();
+    } catch (err) { toast(err.message, true); }
   });
-  document.querySelectorAll('[data-goto]').forEach((b) =>
-    b.addEventListener('click', () => switchView(b.dataset.goto))
-  );
-  $('#btn-refresh').addEventListener('click', () => loadSnapshot());
-  $('#btn-scan').addEventListener('click', doScan);
-  $('#agent-search').addEventListener('input', renderAgentTable);
-  $('#agent-health').addEventListener('change', renderAgentTable);
-  $('#agent-adapter').addEventListener('change', renderAgentTable);
-  $('#log-stream').addEventListener('click', (e) => {
-    const btn = e.target.closest('.seg-btn');
-    if (!btn) return;
-    document.querySelectorAll('.seg-btn').forEach((b) => b.classList.toggle('active', b === btn));
-    state.logStream = btn.dataset.stream;
-    loadLog();
+  ['#sel-model', '#sel-agent', '#sel-mode', '#sel-side-effects'].forEach((s) =>
+    $(s).addEventListener('change', updateComposerHint));
+  $('#btn-send').addEventListener('click', send);
+  $('#prompt-input').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
   });
-  $('#side-address').textContent = location.host;
+  bindChips();
+  $('#btn-toggle-ctx').addEventListener('click', () => {
+    state.contextOpen = !state.contextOpen;
+    $('.workspace-grid').classList.toggle('no-context', !state.contextOpen);
+    $('#context-panel').style.display = state.contextOpen ? '' : 'none';
+    $('#btn-toggle-ctx').textContent = state.contextOpen ? '收起' : '展开';
+  });
+  $('#btn-rescan').addEventListener('click', async () => {
+    try {
+      await api('/api/scan', { method: 'POST', body: '{}' });
+      await refreshAll();
+      toast('扫描完成');
+    } catch (err) { toast(err.message, true); }
+  });
+  $('#btn-refresh-agents').addEventListener('click', () => refreshAll());
+  $('#agent-filter').addEventListener('input', renderAgents);
+  $('#btn-route').addEventListener('click', simulateRoute);
+  $('#btn-refresh-models').addEventListener('click', async () => {
+    try {
+      state.models = await api(`/api/models?policy=${encodeURIComponent(state.policy)}&refresh=1`);
+      state.providers = await api('/api/providers');
+      renderSelectors(); renderContext(); renderModels();
+      toast('模型探测完成');
+    } catch (err) { toast(err.message, true); }
+  });
+  $('#provider-form').addEventListener('submit', submitProvider);
+  $('#btn-stress').addEventListener('click', runStress);
+  $('#btn-clear-alerts').addEventListener('click', async () => {
+    try {
+      await api('/api/alerts/clear', { method: 'POST', body: '{}' }).catch(() => null);
+      await refreshAll();
+      toast('已刷新告警');
+    } catch (err) { toast(err.message, true); }
+  });
 }
 
-bind();
-renderStressForm();
-loadSnapshot({ quiet: true });
+async function init() {
+  bindGlobal();
+  try {
+    await refreshAll();
+    renderMessages();
+  } catch (err) {
+    toast(`初始化失败：${err.message}`, true);
+  }
+  setInterval(() => {
+    if (!state.busy && state.view === 'workspace') {
+      api('/api/snapshot').then((s) => { state.snapshot = s; renderContext(); renderRailMeta(); }).catch(() => {});
+    }
+  }, 15_000);
+}
+
+init();

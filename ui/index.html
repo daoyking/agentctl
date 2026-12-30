@@ -3,156 +3,272 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>agentctl · 本地 Agent 控制平面</title>
+  <title>agentctl · 本地优先 Agent 工作台</title>
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
-  <div class="shell">
-    <aside class="sidebar">
+  <div class="app-shell">
+    <!-- Left rail: sessions + navigation -->
+    <aside class="rail">
       <div class="brand">
-        <div class="brand-mark" aria-hidden="true">
-          <svg viewBox="0 0 32 32" width="28" height="28" fill="none">
-            <rect x="2" y="2" width="28" height="28" rx="8" stroke="url(#g)" stroke-width="1.6"/>
-            <path d="M9 12h14M9 16h9M9 20h14" stroke="url(#g)" stroke-width="1.8" stroke-linecap="round"/>
-            <circle cx="22" cy="16" r="2.2" fill="#38bdf8"/>
-            <defs><linearGradient id="g" x1="2" y1="2" x2="30" y2="30"><stop stop-color="#38bdf8"/><stop offset="1" stop-color="#818cf8"/></linearGradient></defs>
+        <div class="brand-mark">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M19.1 4.9L17 7M7 17l-2.1 2.1"/>
           </svg>
         </div>
         <div>
           <div class="brand-name">agentctl</div>
-          <div class="brand-sub">LOCAL CONTROL PLANE</div>
+          <div class="brand-sub">LOCAL AGENT WORKSPACE</div>
         </div>
       </div>
 
-      <nav class="nav" id="nav">
-        <button class="nav-item active" data-view="overview"><span class="nav-ico">◎</span>总览与调度</button>
-        <button class="nav-item" data-view="agents"><span class="nav-ico">◈</span>Agent 注册表</button>
-        <button class="nav-item" data-view="runs"><span class="nav-ico">▤</span>运行与日志</button>
-        <button class="nav-item" data-view="stress"><span class="nav-ico">⚡</span>压力与告警</button>
-        <button class="nav-item" data-view="plans"><span class="nav-ico">⤳</span>计划与批次</button>
+      <button class="btn-new-task" id="btn-new-session">
+        <span class="plus">＋</span> 新任务
+      </button>
+
+      <div class="rail-section-label">会话</div>
+      <div class="session-list" id="session-list">
+        <div class="empty small">加载中…</div>
+      </div>
+
+      <div class="rail-section-label">工作台</div>
+      <nav class="nav" id="main-nav">
+        <button class="nav-item active" data-view="workspace"><span class="nav-ico">◈</span> 任务工作台</button>
+        <button class="nav-item" data-view="agents"><span class="nav-ico">⬡</span> 本机 Agent</button>
+        <button class="nav-item" data-view="models"><span class="nav-ico">◉</span> 模型库与云接入</button>
+        <button class="nav-item" data-view="ops"><span class="nav-ico">▤</span> 调度与运维</button>
       </nav>
 
-      <div class="sidebar-foot">
-        <div class="pill-row"><span class="dot dot-live"></span>loopback · 本地优先</div>
-        <div class="muted mono" id="side-address">127.0.0.1:4173</div>
-        <div class="muted">v0.1.0 · P2 Console</div>
+      <div class="rail-foot">
+        <div class="pill-row"><span class="dot dot-live"></span><span id="rail-status">本地服务在线</span></div>
+        <div class="pill-row mono" id="rail-meta">—</div>
       </div>
     </aside>
 
-    <main class="main">
+    <!-- Main content -->
+    <main class="workspace">
       <header class="topbar">
         <div class="topbar-left">
-          <div class="eyebrow">CONTROL PLANE / <span id="view-label">总览与调度</span></div>
-          <h1 id="view-title">本机 Agent 态势</h1>
+          <div class="eyebrow" id="view-eyebrow">UNIFIED LOCAL-FIRST ENTRY</div>
+          <h1 id="view-title">任务工作台</h1>
         </div>
         <div class="topbar-actions">
-          <span class="clock mono" id="updated-at">--</span>
-          <button class="btn btn-ghost" id="btn-scan">重新扫描</button>
-          <button class="btn btn-primary" id="btn-refresh">刷新数据</button>
+          <span class="policy-chip" title="本地模型不可用时自动降级云模型">本地优先</span>
+          <select id="global-policy" class="select compact" aria-label="模型调度策略">
+            <option value="local-first">本地优先（云兜底）</option>
+            <option value="local-only">仅本地模型</option>
+            <option value="auto">自动均衡</option>
+            <option value="cloud-only">仅云模型</option>
+          </select>
+          <button class="btn ghost" id="btn-rescan" title="重新扫描本机 Agent 与模型">↻ 扫描</button>
         </div>
       </header>
 
-      <div class="toast" id="toast" hidden></div>
+      <!-- VIEW: workspace -->
+      <section class="view active" id="view-workspace">
+        <div class="workspace-grid">
+          <div class="chat-column">
+            <div class="control-bar">
+              <div class="control-group">
+                <label>模型</label>
+                <select id="sel-model" class="select"><option value="">自动（本地优先）</option></select>
+              </div>
+              <div class="control-group">
+                <label>执行器</label>
+                <select id="sel-agent" class="select"><option value="">自动路由</option></select>
+              </div>
+              <div class="control-group">
+                <label>模式</label>
+                <select id="sel-mode" class="select">
+                  <option value="auto">自动</option>
+                  <option value="model">仅模型推理</option>
+                  <option value="agent">仅 Agent 分发</option>
+                </select>
+              </div>
+              <div class="control-group">
+                <label>副作用</label>
+                <select id="sel-side-effects" class="select">
+                  <option value="none">无（安全）</option>
+                  <option value="read_only">只读</option>
+                  <option value="writes_files">写文件（需确认）</option>
+                  <option value="external">外部动作（需确认）</option>
+                </select>
+              </div>
+            </div>
 
-      <section class="view active" id="view-overview">
-        <div class="kpi-grid" id="kpi-grid"></div>
-        <div class="grid-2">
-          <div class="panel">
-            <div class="panel-head"><h2>调度器压力</h2><span class="badge" id="pressure-badge">normal</span></div>
-            <div class="panel-body" id="pressure-panel"></div>
-          </div>
-          <div class="panel">
-            <div class="panel-head"><h2>告警时间线</h2><span class="muted mono" id="alert-count">0</span></div>
-            <div class="panel-body" id="alert-panel"></div>
-          </div>
-        </div>
-        <div class="panel">
-          <div class="panel-head"><h2>最近运行</h2><button class="btn-link" data-goto="runs">查看全部 →</button></div>
-          <div class="panel-body" id="recent-runs"></div>
-        </div>
-      </section>
+            <div class="messages" id="messages">
+              <div class="welcome">
+                <div class="welcome-ico">◈</div>
+                <h2>一句话调度本机 Agent 与模型</h2>
+                <p>默认以本机 Ollama 模型为主；需要代码、文件、工具执行时自动路由到最合适的本地 Agent。云模型作为可配置兜底。</p>
+                <div class="example-chips" id="example-chips">
+                  <button class="chip" data-prompt="用简单的语言解释一下本地模型路由和云端降级的区别">解释本地模型路由</button>
+                  <button class="chip" data-prompt="扫描本机所有 agent 并列出健康状态">扫描本机 Agent</button>
+                  <button class="chip" data-prompt="查看当前调度器压力和最近告警">查看调度压力</button>
+                </div>
+              </div>
+            </div>
 
-      <section class="view" id="view-agents">
-        <div class="toolbar">
-          <input class="input" id="agent-search" placeholder="搜索 ID / 名称 / 能力 / 端点…" />
-          <select class="select" id="agent-health">
-            <option value="">全部健康状态</option>
-            <option value="online">online</option>
-            <option value="offline">offline</option>
-            <option value="unknown">unknown</option>
-            <option value="degraded">degraded</option>
-            <option value="disabled">disabled</option>
-          </select>
-          <select class="select" id="agent-adapter"><option value="">全部 Adapter</option></select>
-          <span class="muted mono" id="agent-count"></span>
-        </div>
-        <div class="split">
-          <div class="panel">
-            <div class="panel-head"><h2>已注册 Agent</h2><span class="muted">点击查看详情与路由模拟</span></div>
-            <div class="panel-body table-wrap" id="agent-table"></div>
-          </div>
-          <div class="panel" id="agent-detail-panel">
-            <div class="panel-head"><h2>Agent 详情 / 路由模拟</h2></div>
-            <div class="panel-body" id="agent-detail">
-              <div class="empty">选择左侧一个 Agent，查看探针、历史运行与确定性路由打分。</div>
+            <div class="composer">
+              <textarea id="prompt-input" rows="3" placeholder="输入任务或问题…  Enter 发送 · Shift+Enter 换行"></textarea>
+              <div class="composer-foot">
+                <span class="composer-hint" id="composer-hint">本地优先 · 自动路由</span>
+                <button class="btn primary" id="btn-send">发送 ↵</button>
+              </div>
             </div>
           </div>
+
+          <aside class="context-panel" id="context-panel">
+            <div class="ctx-head">
+              <span>决策与运行上下文</span>
+              <button class="btn ghost tiny" id="btn-toggle-ctx">收起</button>
+            </div>
+            <div class="ctx-body" id="ctx-body">
+              <div class="ctx-card">
+                <div class="ctx-title">本地模型状态</div>
+                <div id="ctx-models"><div class="empty small">探测中…</div></div>
+              </div>
+              <div class="ctx-card">
+                <div class="ctx-title">最近一次决策</div>
+                <div id="ctx-decision"><div class="empty small">发送任务后显示模型与 Agent 打分</div></div>
+              </div>
+              <div class="ctx-card">
+                <div class="ctx-title">调度压力</div>
+                <div id="ctx-scheduler"><div class="empty small">—</div></div>
+              </div>
+              <div class="ctx-card">
+                <div class="ctx-title">最近告警</div>
+                <div id="ctx-alerts"><div class="empty small">无告警</div></div>
+              </div>
+            </div>
+          </aside>
         </div>
       </section>
 
-      <section class="view" id="view-runs">
+      <!-- VIEW: agents -->
+      <section class="view" id="view-agents">
         <div class="panel">
-          <div class="panel-head"><h2>运行历史</h2><span class="muted mono" id="run-count"></span></div>
-          <div class="panel-body table-wrap" id="run-table"></div>
+          <div class="panel-head">
+            <div><h3>本机 Agent 注册表</h3><p class="sub">CLI / HTTP / MCP 统一发现，按能力与资源自动路由</p></div>
+            <div class="row-actions">
+              <input id="agent-filter" class="input" placeholder="搜索 ID / 能力…" />
+              <button class="btn ghost" id="btn-refresh-agents">刷新</button>
+            </div>
+          </div>
+          <div class="stat-strip" id="agent-stats"></div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>ID</th><th>类型</th><th>健康</th><th>能力</th><th>内存画像</th><th>并发</th><th>端点</th><th></th></tr></thead>
+              <tbody id="agent-table"></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="panel" id="route-panel">
+          <div class="panel-head"><div><h3>路由打分模拟（dry-run）</h3><p class="sub">不会执行任何任务，仅预览确定性打分</p></div></div>
+          <div class="route-form">
+            <input id="route-prompt" class="input" placeholder="输入任务描述，例如：修复单元测试并重新构建" />
+            <select id="route-capability" class="select"></select>
+            <button class="btn primary" id="btn-route">模拟路由</button>
+          </div>
+          <div id="route-result"></div>
+        </div>
+      </section>
+
+      <!-- VIEW: models -->
+      <section class="view" id="view-models">
+        <div class="panel">
+          <div class="panel-head">
+            <div><h3>模型目录</h3><p class="sub">本地 Ollama / llama.cpp 优先，云模型按需接入与降级</p></div>
+            <button class="btn ghost" id="btn-refresh-models">↻ 重新探测</button>
+          </div>
+          <div class="stat-strip" id="model-stats"></div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>模型 ID</th><th>来源</th><th>状态</th><th>已加载</th><th>大小</th><th>能力</th><th>优先级</th></tr></thead>
+              <tbody id="model-table"></tbody>
+            </table>
+          </div>
         </div>
         <div class="panel">
           <div class="panel-head">
-            <h2>日志查看</h2>
-            <div class="seg" id="log-stream">
-              <button class="seg-btn active" data-stream="stdout">stdout</button>
-              <button class="seg-btn" data-stream="stderr">stderr</button>
-              <button class="seg-btn" data-stream="timeline">timeline</button>
-            </div>
+            <div><h3>Provider 配置</h3><p class="sub">API Key 仅保存在本机 0600 文件，绝不出现在 API 响应与日志中</p></div>
           </div>
-          <div class="panel-body"><pre class="log-view" id="log-view">选择一条运行记录查看日志。</pre></div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>ID</th><th>类型</th><th>本地/云</th><th>Base URL</th><th>健康</th><th>模型数</th><th>密钥</th><th></th></tr></thead>
+              <tbody id="provider-table"></tbody>
+            </table>
+          </div>
+          <details class="provider-form-wrap">
+            <summary>＋ 添加云模型 Provider（OpenAI 兼容）</summary>
+            <form id="provider-form" class="provider-form">
+              <div class="form-grid">
+                <label>ID <input class="input" name="id" required placeholder="deepseek" /></label>
+                <label>显示名 <input class="input" name="displayName" placeholder="DeepSeek" /></label>
+                <label>Base URL <input class="input" name="baseUrl" required placeholder="https://api.deepseek.com/v1" /></label>
+                <label>API Key <input class="input" name="apiKey" type="password" placeholder="sk-…" /></label>
+                <label>默认模型（逗号分隔） <input class="input" name="models" placeholder="deepseek-chat, deepseek-reasoner" /></label>
+                <label>优先级 <input class="input" name="priority" type="number" value="60" /></label>
+              </div>
+              <button class="btn primary" type="submit">保存 Provider</button>
+            </form>
+          </details>
         </div>
       </section>
 
-      <section class="view" id="view-stress">
-        <div class="grid-2">
+      <!-- VIEW: ops (kept from v1 console) -->
+      <section class="view" id="view-ops">
+        <div class="ops-grid">
           <div class="panel">
-            <div class="panel-head"><h2>确定性压测</h2><span class="muted">固定 seed 可复现</span></div>
-            <div class="panel-body" id="stress-form"></div>
+            <div class="panel-head"><div><h3>调度器快照</h3><p class="sub">预算、并发槽、FIFO 等待与压力分级</p></div></div>
+            <div id="ops-scheduler"></div>
           </div>
           <div class="panel">
-            <div class="panel-head"><h2>压测报告</h2><span class="badge" id="stress-status">idle</span></div>
-            <div class="panel-body" id="stress-report"><div class="empty">配置参数后点击「运行压测」，查看并发、内存预算、等待队列与压力告警。</div></div>
-          </div>
-        </div>
-        <div class="panel">
-          <div class="panel-head"><h2>已保存报告</h2><span class="muted">runs/stress/*.json</span></div>
-          <div class="panel-body table-wrap" id="stress-history"></div>
-        </div>
-      </section>
-
-      <section class="view" id="view-plans">
-        <div class="grid-2">
-          <div class="panel">
-            <div class="panel-head"><h2>分发计划</h2><span class="muted mono" id="plan-count"></span></div>
-            <div class="panel-body table-wrap" id="plan-table"></div>
-          </div>
-          <div class="panel">
-            <div class="panel-head"><h2>并发批次</h2><span class="muted mono" id="batch-count"></span></div>
-            <div class="panel-body table-wrap" id="batch-table"></div>
+            <div class="panel-head"><div><h3>告警时间线</h3><p class="sub">30s 去重冷却与级别升级</p></div><button class="btn ghost tiny" id="btn-clear-alerts">清空</button></div>
+            <div id="ops-alerts"></div>
           </div>
         </div>
         <div class="panel">
-          <div class="panel-head"><h2>回放详情</h2></div>
-          <div class="panel-body"><pre class="log-view" id="json-view">选择计划或批次查看结构化汇总。</pre></div>
+          <div class="panel-head"><div><h3>确定性压测</h3><p class="sub">固定 seed 的虚拟 Agent 预算压测，验证排队、超时与告警</p></div></div>
+          <div class="stress-form">
+            <label>任务数 <input class="input" id="st-tasks" type="number" value="16" /></label>
+            <label>并发槽 <input class="input" id="st-concurrency" type="number" value="3" /></label>
+            <label>内存预算 MB <input class="input" id="st-budget" type="number" value="2048" /></label>
+            <label>等待超时 ms <input class="input" id="st-wait" type="number" value="120" /></label>
+            <label>单任务耗时 ms <input class="input" id="st-hold" type="number" value="8" /></label>
+            <button class="btn primary" id="btn-stress">运行压测</button>
+          </div>
+          <div id="stress-result"></div>
+        </div>
+        <div class="ops-grid">
+          <div class="panel">
+            <div class="panel-head"><div><h3>运行历史</h3><p class="sub">点击某次运行查看标准输出、错误与时间线</p></div></div>
+            <div id="ops-runs"></div>
+          </div>
+          <div class="panel">
+            <div class="panel-head"><div><h3>日志查看器</h3><p class="sub" id="log-title">选择左侧运行记录</p></div></div>
+            <pre class="log-view" id="ops-log">选择运行记录后查看日志…</pre>
+          </div>
+        </div>
+        <div class="ops-grid">
+          <div class="panel">
+            <div class="panel-head"><div><h3>计划回放</h3></div></div>
+            <div id="ops-plans"></div>
+          </div>
+          <div class="panel">
+            <div class="panel-head"><div><h3>批次回放</h3></div></div>
+            <div id="ops-batches"></div>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><div><h3>压测报告档案</h3></div></div>
+          <div id="ops-reports"></div>
         </div>
       </section>
     </main>
   </div>
-  <script type="module" src="/app.js"></script>
+
+  <div class="toast" id="toast"></div>
+  <script src="/app.js"></script>
 </body>
 </html>

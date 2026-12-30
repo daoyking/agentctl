@@ -6,7 +6,16 @@ import { fileURLToPath } from 'node:url';
 import { CAPABILITY_VOCAB } from '../core/config.js';
 import { loadAlertsFromJsonl, type SchedulerAlert } from '../core/alerts.js';
 import { runDiscovery } from '../core/discovery.js';
+import { Gateway } from '../core/gateway.js';
 import { ulid } from '../core/ids.js';
+import { decideModel } from '../core/model-router.js';
+import {
+  loadModelProviders,
+  removeModelProvider,
+  sanitizeProviderForApi,
+  upsertModelProvider,
+  type ModelProviderConfig,
+} from '../core/models.js';
 import { Registry } from '../core/registry.js';
 import { routeTask } from '../core/router.js';
 import type { Scheduler } from '../core/scheduler.js';
@@ -22,6 +31,7 @@ export interface UiServerOptions {
   host?: string;
   staticDir?: string;
   alertSink?: (alert: SchedulerAlert) => void;
+  gateway?: Gateway;
 }
 
 export interface UiServerHandle {
@@ -219,6 +229,15 @@ export async function startUiServer(opts: UiServerOptions): Promise<UiServerHand
     throw new Error('UI server must bind to loopback only (127.0.0.1 / ::1 / localhost)');
   }
   const staticDir = resolve(opts.staticDir ?? defaultUiStaticDir());
+  const dataDir = dirname(opts.trace.baseDir);
+  const gateway =
+    opts.gateway ??
+    new Gateway({
+      registry: opts.registry,
+      scheduler: opts.scheduler,
+      trace: opts.trace,
+      dataDir,
+    });
 
   const server = createServer(async (req, res) => {
     try {
@@ -238,6 +257,118 @@ export async function startUiServer(opts: UiServerOptions): Promise<UiServerHand
 
       if (pathname === '/api/snapshot' && method === 'GET') {
         sendJson(res, 200, buildSnapshot(opts));
+        return;
+      }
+
+      // ---- Local-first model layer & unified task gateway ----
+      if (pathname === '/api/models' && method === 'GET') {
+        const catalog = await gateway.getModelCatalog(url.searchParams.get('refresh') === '1');
+        const decision = decideModel(catalog.models, {
+          policy: (url.searchParams.get('policy') as never) || undefined,
+          maxMemoryMb: opts.scheduler.budgetMb,
+        });
+        sendJson(res, 200, { ...catalog, decision });
+        return;
+      }
+
+      if (pathname === '/api/providers' && method === 'GET') {
+        sendJson(res, 200, loadModelProviders(dataDir).map(sanitizeProviderForApi));
+        return;
+      }
+
+      if (pathname === '/api/providers' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const id = typeof body.id === 'string' ? body.id.trim() : '';
+        const baseUrl = typeof body.baseUrl === 'string' ? body.baseUrl.trim() : '';
+        const kind = body.kind;
+        if (!ID_PATTERN.test(id) || !baseUrl) {
+          sendJson(res, 400, { error: 'id and baseUrl are required' });
+          return;
+        }
+        if (kind !== 'ollama' && kind !== 'llamacpp' && kind !== 'openai-compatible') {
+          sendJson(res, 400, { error: 'invalid provider kind' });
+          return;
+        }
+        let parsed: URL;
+        try {
+          parsed = new URL(baseUrl);
+        } catch {
+          sendJson(res, 400, { error: 'invalid baseUrl' });
+          return;
+        }
+        const isLoopback = ['127.0.0.1', 'localhost', '::1'].includes(parsed.hostname);
+        if (!isLoopback && parsed.protocol !== 'https:') {
+          sendJson(res, 400, { error: 'remote provider baseUrl must use https' });
+          return;
+        }
+        const config: ModelProviderConfig = {
+          id,
+          kind,
+          displayName: typeof body.displayName === 'string' && body.displayName ? body.displayName : id,
+          baseUrl,
+          local: typeof body.local === 'boolean' ? body.local : isLoopback,
+          enabled: typeof body.enabled === 'boolean' ? body.enabled : true,
+          priority: typeof body.priority === 'number' && Number.isFinite(body.priority) ? body.priority : 50,
+          ...(typeof body.apiKey === 'string' && body.apiKey ? { apiKey: body.apiKey } : {}),
+          ...(Array.isArray(body.models) ? { models: body.models.filter((x): x is string => typeof x === 'string') } : {}),
+        };
+        const providers = upsertModelProvider(config, dataDir);
+        await gateway.getModelCatalog(true);
+        sendJson(res, 200, providers.map(sanitizeProviderForApi));
+        return;
+      }
+
+      const providerDelete = pathname.match(/^\/api\/providers\/([A-Za-z0-9_-]+)$/);
+      if (providerDelete && method === 'DELETE') {
+        const providers = removeModelProvider(providerDelete[1], dataDir);
+        await gateway.getModelCatalog(true);
+        sendJson(res, 200, providers.map(sanitizeProviderForApi));
+        return;
+      }
+
+      if (pathname === '/api/sessions' && method === 'GET') {
+        sendJson(res, 200, gateway.sessions.list());
+        return;
+      }
+
+      const sessionMatch = pathname.match(/^\/api\/sessions\/([A-Za-z0-9_-]+)$/);
+      if (sessionMatch) {
+        if (method === 'GET') {
+          const session = gateway.sessions.get(sessionMatch[1]);
+          if (!session) {
+            sendJson(res, 404, { error: 'session not found' });
+            return;
+          }
+          sendJson(res, 200, session);
+          return;
+        }
+        if (method === 'DELETE') {
+          sendJson(res, 200, { deleted: gateway.sessions.delete(sessionMatch[1]) });
+          return;
+        }
+      }
+
+      if (pathname === '/api/chat' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const result = await gateway.submit({
+          prompt: typeof body.prompt === 'string' ? body.prompt : '',
+          ...(typeof body.sessionId === 'string' ? { sessionId: body.sessionId } : {}),
+          ...(body.mode === 'auto' || body.mode === 'model' || body.mode === 'agent' ? { mode: body.mode } : {}),
+          ...(typeof body.modelId === 'string' ? { modelId: body.modelId } : {}),
+          ...(typeof body.agentId === 'string' ? { agentId: body.agentId } : {}),
+          ...(typeof body.policy === 'string' ? { policy: body.policy as never } : {}),
+          ...(Array.isArray(body.capabilities) ? { capabilities: body.capabilities as never } : {}),
+          ...(body.sideEffects === 'none' ||
+          body.sideEffects === 'read_only' ||
+          body.sideEffects === 'writes_files' ||
+          body.sideEffects === 'external'
+            ? { sideEffects: body.sideEffects }
+            : {}),
+          ...(typeof body.maxBudgetMb === 'number' ? { maxBudgetMb: body.maxBudgetMb } : {}),
+          ...(typeof body.cwd === 'string' ? { cwd: body.cwd } : {}),
+          ...(typeof body.timeoutMs === 'number' ? { timeoutMs: body.timeoutMs } : {}),
+        });
+        sendJson(res, 200, result);
         return;
       }
 
@@ -346,6 +477,12 @@ export async function startUiServer(opts: UiServerOptions): Promise<UiServerHand
       if (pathname === '/api/alerts' && method === 'GET') {
         const alerts = readAlerts(opts.trace);
         sendJson(res, 200, { total: alerts.length, alerts });
+        return;
+      }
+
+      if (pathname === '/api/alerts/clear' && method === 'POST') {
+        writeFileSync(alertLogPath(opts.trace), '', 'utf8');
+        sendJson(res, 200, { ok: true });
         return;
       }
 

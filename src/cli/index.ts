@@ -6,6 +6,7 @@ import { getAdapter } from '../adapters/index.js';
 import { MCP_HANDSHAKE_TIMEOUT_MS, connectMcp, renderMcpContent, type McpClient } from '../adapters/mcp.js';
 import {
   CAPABILITY_VOCAB,
+  DATA_DIR,
   DB_PATH,
   DEFAULT_TIMEOUT_MS,
   RUNS_DIR,
@@ -17,7 +18,16 @@ import {
   type SchedulerAlert,
 } from '../core/alerts.js';
 import { discoverConfig, discoverLsh, discoverPath, discoverPorts, runDiscovery } from '../core/discovery.js';
+import { Gateway } from '../core/gateway.js';
 import { ulid } from '../core/ids.js';
+import { decideModel } from '../core/model-router.js';
+import {
+  loadModelProviders,
+  removeModelProvider,
+  sanitizeProviderForApi,
+  upsertModelProvider,
+  type ModelProviderConfig,
+} from '../core/models.js';
 import { Registry } from '../core/registry.js';
 import { routeTask } from '../core/router.js';
 import { Scheduler } from '../core/scheduler.js';
@@ -52,6 +62,7 @@ const program = new Command();
 let registry: Registry;
 let scheduler: Scheduler;
 let trace: Trace;
+let gateway: Gateway;
 let jsonMode = false;
 
 function alertLogPath(): string {
@@ -266,8 +277,9 @@ program
     const opts = thisCommand.opts();
     jsonMode = !!opts.json;
     const dataDir = opts.dataDir ? resolve(opts.dataDir) : undefined;
-    registry = new Registry(dataDir ? join(dataDir, 'registry.db') : DB_PATH);
-    trace = new Trace(dataDir ? join(dataDir, 'runs') : RUNS_DIR);
+    const resolvedDataDir = dataDir ?? DATA_DIR;
+    registry = new Registry(join(resolvedDataDir, 'registry.db'));
+    trace = new Trace(join(resolvedDataDir, 'runs'));
     const alertThresholds = {
       ...(opts.warnRatio !== undefined ? { warnRatio: clampRatio(opts.warnRatio, 0.75) } : {}),
       ...(opts.criticalRatio !== undefined ? { criticalRatio: clampRatio(opts.criticalRatio, 0.9) } : {}),
@@ -282,6 +294,12 @@ program
       ...(opts.minFree !== undefined ? { minFreeMemMb: opts.minFree } : {}),
       ...(opts.waitTimeout !== undefined ? { waitTimeoutMs: opts.waitTimeout } : {}),
       alerts,
+    });
+    gateway = new Gateway({
+      registry,
+      scheduler,
+      trace,
+      dataDir: resolvedDataDir,
     });
   });
 
@@ -1315,6 +1333,7 @@ program
       registry,
       scheduler,
       trace,
+      gateway,
       port: opts.port,
       host: opts.host,
       ...(opts.staticDir ? { staticDir: resolve(opts.staticDir) } : {}),
@@ -1347,6 +1366,155 @@ program
       process.once('SIGINT', shutdown);
       process.once('SIGTERM', shutdown);
     });
+  });
+
+const modelsCmd = program.command('models').description('Inspect local-first model catalog and providers');
+
+modelsCmd
+  .description('List local and cloud models with deterministic local-first ranking')
+  .option('--refresh', 'force re-probe of all providers')
+  .option('--policy <policy>', 'local-first | local-only | auto | cloud-only', 'local-first')
+  .option('--route <prompt>', 'preview model decision for a prompt (dry-run)')
+  .action(async (opts) => {
+    const catalog = await gateway.getModelCatalog(!!opts.refresh);
+    const decision = decideModel(catalog.models, {
+      policy: opts.policy as never,
+      maxMemoryMb: scheduler.budgetMb,
+    });
+    emit(
+      { ...catalog, decision, routePreview: opts.route ? { prompt: opts.route, selected: decision.selected?.id ?? null } : undefined },
+      jsonMode,
+      () => {
+        console.log(
+          table(
+            ['ID', 'LOCAL', 'HEALTH', 'LOADED', 'SIZE', 'CAPABILITIES'],
+            catalog.models.map((m) => [
+              m.id,
+              m.local ? 'yes' : 'cloud',
+              m.health,
+              m.loaded ? 'loaded' : '-',
+              m.sizeMb ? `${m.sizeMb}MB` : '-',
+              m.capabilities.join(','),
+            ])
+          )
+        );
+        console.log(
+          `Policy: ${decision.policy} | selected: ${decision.selected?.id ?? 'none'} | ${decision.reason}`
+        );
+        for (const err of catalog.errors) console.log(`Provider ${err.providerId}: ${err.message}`);
+      }
+    );
+  });
+
+modelsCmd
+  .command('providers')
+  .description('List configured model providers (API keys are never printed)')
+  .action(() => {
+    emit(loadModelProviders().map(sanitizeProviderForApi), jsonMode, () => {
+      console.log(
+        table(
+          ['ID', 'KIND', 'LOCAL', 'ENABLED', 'BASE URL', 'KEY'],
+          loadModelProviders().map((p) => [
+            p.id,
+            p.kind,
+            p.local ? 'yes' : 'cloud',
+            p.enabled ? 'yes' : 'no',
+            shorten(p.baseUrl, 60),
+            p.apiKey ? 'set' : '-',
+          ])
+        )
+      );
+    });
+  });
+
+const providerCmd = modelsCmd.command('provider').description('Manage model providers');
+
+providerCmd
+  .command('add')
+  .description('Add or update a model provider (credentials stored locally with 0600 permissions)')
+  .requiredOption('--id <id>', 'provider id')
+  .requiredOption('--base-url <url>', 'provider base URL (https for remote)')
+  .option('--kind <kind>', 'ollama | llamacpp | openai-compatible', 'openai-compatible')
+  .option('--display-name <name>', 'display name')
+  .option('--api-key <key>', 'API key (stored locally, never exposed by APIs)')
+  .option('--model <name>', 'known model id (repeatable)', (v: string, acc: string[]) => [...acc, v], [])
+  .option('--local', 'mark provider as local')
+  .option('--priority <n>', 'ranking priority (lower wins)', Number, 50)
+  .option('--disable', 'disable provider')
+  .action((opts) => {
+    const config: ModelProviderConfig = {
+      id: opts.id,
+      kind: opts.kind,
+      displayName: opts.displayName || opts.id,
+      baseUrl: opts.baseUrl,
+      local: !!opts.local,
+      enabled: !opts.disable,
+      priority: opts.priority,
+      ...(opts.apiKey ? { apiKey: opts.apiKey } : {}),
+      ...(opts.model?.length ? { models: opts.model } : {}),
+    };
+    const providers = upsertModelProvider(config);
+    emit(providers.map(sanitizeProviderForApi), jsonMode, () => {
+      console.log(`Saved provider ${config.id} (${config.baseUrl})`);
+    });
+  });
+
+providerCmd
+  .command('remove <id>')
+  .description('Remove a model provider')
+  .action((id) => {
+    const providers = removeModelProvider(id);
+    emit(providers.map(sanitizeProviderForApi), jsonMode, () => console.log(`Removed provider ${id}`));
+  });
+
+program
+  .command('chat')
+  .description('Unified local-first task entry: pick model + agent, dispatch, record session')
+  .argument('<prompt>', 'task or question')
+  .option('--session <id>', 'continue an existing session')
+  .option('--mode <mode>', 'auto | model | agent', 'auto')
+  .option('--model <id>', 'explicit model id (e.g. ollama:qwen3:4b)')
+  .option('--agent <id>', 'explicit agent id')
+  .option('--policy <policy>', 'local-first | local-only | auto | cloud-only', 'local-first')
+  .option('--side-effects <level>', 'none | read_only | writes_files | external', 'none')
+  .option('--json', 'emit full JSON result')
+  .option('--yes', 'confirm external side effects')
+  .action(async (prompt, opts) => {
+    if (opts.sideEffects !== 'none' && !opts.yes) {
+      console.error(`error: sideEffects=${opts.sideEffects}; pass --yes to confirm`);
+      process.exitCode = EXIT.NEED_CONFIRM;
+      return;
+    }
+    const result = await gateway.submit({
+      prompt,
+      ...(opts.session ? { sessionId: opts.session } : {}),
+      mode: opts.mode,
+      ...(opts.model ? { modelId: opts.model } : {}),
+      ...(opts.agent ? { agentId: opts.agent } : {}),
+      policy: opts.policy,
+      sideEffects: opts.sideEffects,
+    });
+    const verbose = jsonMode || opts.json;
+    emit(
+      {
+        sessionId: result.session.id,
+        executionMode: result.executionMode,
+        modelId: result.message.modelId ?? null,
+        agentId: result.message.agentId ?? null,
+        runId: result.message.runId ?? null,
+        fallbackUsed: result.fallbackUsed,
+        content: result.message.content,
+        error: result.message.error ?? null,
+      },
+      verbose,
+      () => {
+        console.log(
+          `[${result.executionMode}] model=${result.message.modelId ?? '-'} agent=${result.message.agentId ?? '-'} session=${result.session.id}`
+        );
+        console.log(result.message.content);
+        if (result.message.error) process.exitCode = EXIT.ERROR;
+      }
+    );
   });
 
 program.parseAsync(process.argv).then(() => {

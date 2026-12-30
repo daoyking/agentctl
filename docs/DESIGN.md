@@ -1,12 +1,12 @@
-# agentctl — 本地 Agent 控制平面设计文档
+# agentctl — 本地优先 Agent 工作台设计文档
 
 | 项 | 值 |
 |---|---|
-| 状态 | Approved v0.1，P0/P1（含压力告警与压测）与 P2 Web 控制台已实现 |
-| 日期 | 2026-12-23（评审通过 2026-12-24） |
-| 定位 | 本机异构 Agent 的注册、能力发现、任务路由、分发与可观测性 |
-| 约束 | 本地优先、零云依赖、单用户、可解释、人确认后执行 |
-| 技术栈 | Node.js 22 + TypeScript + SQLite + YAML |
+| 状态 | Approved v0.1；P0/P1/P2 已实现；v0.2 定位修订详见 §17 |
+| 日期 | 2026-12-23（评审通过 2026-12-24；v0.2 修订 2026-12-30） |
+| 定位 | 本地优先的 Agent 工作台：统一任务入口调度本机所有 Agent 与模型（本地模型为主、云模型兜底），兼具控制平面与可观测性 |
+| 约束 | 本地优先、密钥仅存本地、单用户、可解释、人确认后执行 |
+| 技术栈 | Node.js 22 + TypeScript + SQLite + YAML + 零构建 Web GUI |
 
 ---
 
@@ -37,11 +37,11 @@
 
 ### 1.2 非目标（MVP 阶段明确不做）
 
-- 不做模型路由（已由 OmniRoute :20128 / OrcaRouter :7001 承担）
+- 不做模型路由（**v0.2 已修订**：新增内置本地优先模型层与云 provider，见 §17；OmniRoute / OrcaRouter 可继续作为 provider 挂载）
 - 不重复 LSH 的 L1/L2/L3 健康探针与 auto-scan 实现（只读复用其结果）
 - 不做 Agent 之间的自由对话或无限递归编排
-- 不做云端同步、多机协同、Web 服务、用户系统
-- 不做桌面 UI（V1 再说）
+- 不做云端同步、多机协同、用户系统
+- 不做桌面 UI（**v0.2 已修订**：提供 loopback Web 工作台并可挂 `agenthub` WebView，见 §17）
 
 ### 1.3 本机实测基线（2026-12-23 探测）
 
@@ -456,9 +456,9 @@ EXCLUDED
 |---|---|---|
 | **P0（MVP，本次）** | 仓库骨架、Registry DDL、Discovery（path/config/port）、`scan`、`status`、`agent` 管理、Router 打分、`route`、stdio/http Adapter、`run`、Trace/artifacts | 在本机跑 `scan` 发现 ≥8 个 CLI + ≥2 个在线服务 + ≥4 个 MCP；`route` 输出可解释排序；`run` 能真实调起一个本地 Agent 并归档日志 |
 | **P1（已完成）** | MCP Adapter 完整实现（stdio/HTTP `tools/list` + `tools/call`）、`mcp tools` / `mcp call` CLI、`dispatch` 线性编排与计划回放、`lsh import`、并发调度与内存预算收紧、TUI 日志 | **已达成**：两阶段分发（本机 MCP `run_code` 计算 → 本地 report agent 生成 Markdown 报告）真实跑通并回放，`examples/two-phase-plan.yaml` 提供可复现演示；并发 `batch` 调度（全局并发槽、内存预算、物理空闲内存底线、FIFO 等待队列、等待超时、峰值统计、fail-fast 取消）已实现，`examples/concurrent-batch.yaml` 与 `runs/batches/<batchId>.json` 汇总落盘；零依赖交互式 TUI 日志浏览器（分栏运行列表、日志流切换、搜索高亮、跟随尾部、非 TTY 静态降级）已实现；调度器压力分级（normal/warning/critical）、告警去重与级别升级、JSONL 跨进程持久化、确定性压测 `scheduler stress` 已实现；48/48 测试通过 |
-| **P2（进行中）** | `agenthub` UI 接入、历史决策校准权重、策略与审批流、MCP Server 形式对外暴露自身能力 | **已达成**：`agentctl ui` 本地 loopback Web 控制台（总览/调度压力/告警/Agent 注册表/路由模拟/运行日志/压测报告/计划回放），零前端构建依赖；`--register-agenthub` 幂等写入 `AgentHub/platforms.json`，由 `agenthub` Tauri WebView 标签页承载；`examples/ollama-budget-demo.mjs` 使用真实 Ollama Agent 资源画像（20480MB）完成预算/排队/超时/告警演示；53/53 测试通过。剩余：历史决策权重校准、审批流、MCP Server 暴露 |
+| **P2（已完成）** | 本地优先模型层、统一任务 Gateway、Orca 式 Web 工作台与 `agenthub` 集成、真实 Ollama 预算压测演示 | **已达成**：`models.ts` / `model-router.ts` 探测 Ollama/llama.cpp/OpenAI 兼容 provider，支持四种策略与云降级；`gateway.ts` 统一任务入口与会话持久化；`agentctl ui` 本地 loopback Web 工作台（统一任务/对话入口 + 运维视图），零前端构建依赖；`--register-agenthub` 幂等写入 `AgentHub/platforms.json`；`examples/ollama-budget-demo.mjs` 使用真实 Ollama Agent 资源画像（20480MB）完成预算/排队/超时/告警演示；58/58 测试通过 |
 
-**明确延期**：多机分发、Agent 自由对话、自动验收判定、云端同步。
+**明确延期**：多机分发、Agent 间自由对话与递归编排、自动验收判定、云端同步、历史决策权重校准与审批流、MCP Server 形式对外暴露。
 
 ---
 
@@ -478,6 +478,9 @@ agentctl/
 │   │   ├── scheduler.ts         # 预算、队列、超时、压力指标
 │   │   ├── alerts.ts            # 压力分级、告警去重与升级、JSONL 解析
 │   │   ├── stress.ts            # 确定性合成压测引擎
+│   │   ├── models.ts            # 本地/云 provider 探测、推理与 0600 密钥存储
+│   │   ├── model-router.ts      # 本地优先模型打分与云降级
+│   │   ├── gateway.ts           # 统一任务入口、会话持久化与 Agent/模型分发
 │   │   └── trace.ts             # 日志与产物
 │   ├── adapters/                # stdio / http / mcp
 │   ├── tui/                     # app（raw mode 控制器）· render · state
@@ -502,3 +505,21 @@ agentctl/
 4. **内存预算策略**（§9）：`mem_estimate_mb` 靠手工预置 + 启发式，是否接受「MVP 先预置本机已知 Agent，未知按 2048MB 保守估计」；
 5. **Task Spec 字段**（§7）是否够用，是否需要加 `retry` / `onFailure` / `env` 覆盖；
 6. **MVP 边界**（§14）是否要收得更小（例如先只做 `scan` + `status` + `route`，把 `run` 推到 P1）。
+
+---
+
+## 17. v0.2 定位修订：本地优先 Agent 工作台（2026-12-30）
+
+v0.1 把 `agentctl` 定位为「运维视角的控制平面」，但实际使用诉求是 **Orca 式每日打开即派活的 GUI**：统一入口调度本机所有 Agent 与模型，本地模型为主、云模型支持。底层注册表、Discovery、Router、Scheduler、Adapter、Trace 全部保留，新增三层：
+
+| 模块 | 职责 | 关键契约 |
+|---|---|---|
+| `src/core/models.ts` | Ollama `/api/tags` + `/api/ps`、llama.cpp / OpenAI 兼容 `/v1/models` 探测；JSON 与 SSE 推理兼容；provider 配置 0600 落盘 | `probeModels()`、`runModelInference()`、`sanitizeProviderForApi()`（永不回传 `apiKey`） |
+| `src/core/model-router.ts` | `local-first` / `local-only` / `auto` / `cloud-only`；能力匹配、已加载加成、内存预算过滤、云模型降级 | `decideModel()` 输出 `selected`、`ranked`、`fallbackUsed`、`reason` |
+| `src/core/gateway.ts` | 一句话任务 → `auto` 判断模型直连推理或 Agent 分发，可手动锁定模型/Agent；多轮消息与虚拟模型调度槽 | `submit()`、`SessionStore`（`sessions/<id>.json`，0600） |
+
+GUI 主界面改为三栏工作台：左侧会话/Agent/模型库/监控入口、中央统一输入与消息流、右侧选中模型/Agent/执行轨迹；原运维视图降为二级标签。CLI 新增 `chat` 与 `models` 命令，与 GUI 共用 `Gateway`。
+
+安全边界相应扩展：远程云 provider 必须 HTTPS；provider 密钥仅存本地 `0600` 文件且不进入 SQLite、路由决策或 API 响应；模型推理同样经过 Scheduler 虚拟槽，受内存预算与并发上限约束。
+
+**验证**：58/58 测试通过（新增 `test/gateway.test.ts` 覆盖 provider 权限与密钥隔离、四种模型策略、SSE/JSON 推理、会话持久化、模型/Agent 双路径与 UI API）。
