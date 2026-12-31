@@ -8,6 +8,7 @@ import { loadAlertsFromJsonl, type SchedulerAlert } from '../core/alerts.js';
 import { runDiscovery } from '../core/discovery.js';
 import { Gateway } from '../core/gateway.js';
 import { ulid } from '../core/ids.js';
+import { readSamples, summarizeSamples } from '../core/metrics.js';
 import { decideModel } from '../core/model-router.js';
 import {
   loadModelProviders,
@@ -268,6 +269,23 @@ export async function startUiServer(opts: UiServerOptions): Promise<UiServerHand
           maxMemoryMb: opts.scheduler.budgetMb,
         });
         sendJson(res, 200, { ...catalog, decision });
+        return;
+      }
+
+      if (pathname === '/api/metrics' && method === 'GET') {
+        const catalog = await gateway.getModelCatalog(url.searchParams.get('refresh') === '1');
+        const policy = url.searchParams.get('policy') || 'local-first';
+        const decision = decideModel(catalog.models, {
+          policy: policy as never,
+          maxMemoryMb: opts.scheduler.budgetMb,
+        });
+        const samples = readSamples(dataDir);
+        sendJson(res, 200, {
+          generatedAt: new Date().toISOString(),
+          policy,
+          decision,
+          ...summarizeSamples(samples),
+        });
         return;
       }
 

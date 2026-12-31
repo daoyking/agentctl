@@ -321,13 +321,57 @@ export function sanitizeProviderForApi(provider: ModelProviderConfig): Record<st
   };
 }
 
+/** Rough completion token estimate when the provider does not report usage. */
+export function estimateTokens(text: string): number {
+  if (!text) return 0;
+  let cjk = 0;
+  let other = 0;
+  for (const ch of text) {
+    if (/[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af\uff00-\uffef]/.test(ch)) cjk++;
+    else other++;
+  }
+  return Math.max(1, Math.ceil(cjk / 1.5 + other / 3.8));
+}
+
+function usageTokens(raw: unknown): number | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const usage = obj.usage as Record<string, unknown> | undefined;
+  for (const key of ['completion_tokens', 'output_tokens', 'completionTokens', 'outputTokens']) {
+    const v = usage?.[key] ?? obj[key];
+    if (typeof v === 'number' && Number.isFinite(v) && v > 0) return Math.round(v);
+  }
+  return null;
+}
+
+function withThroughput<T extends { content: string; durationMs: number; estimated?: boolean }>(
+  out: T,
+  reportedTokens: number | null
+): T & { completionTokens: number; tokensPerSecond: number; tokensEstimated: boolean } {
+  const completionTokens = reportedTokens ?? estimateTokens(out.content);
+  const seconds = Math.max(out.durationMs, 1) / 1000;
+  return {
+    ...out,
+    completionTokens,
+    tokensPerSecond: Math.round((completionTokens / seconds) * 10) / 10,
+    tokensEstimated: reportedTokens === null,
+  };
+}
+
 /** Direct model inference against an Ollama or OpenAI-compatible endpoint. */
 export async function runModelInference(
   model: ModelInfo,
   messages: Array<{ role: 'user' | 'assistant' | 'system'; content: string }>,
   timeoutMs = 120_000,
   apiKey?: string
-): Promise<{ content: string; model: string; durationMs: number }> {
+): Promise<{
+  content: string;
+  model: string;
+  durationMs: number;
+  completionTokens: number;
+  tokensPerSecond: number;
+  tokensEstimated: boolean;
+}> {
   const started = Date.now();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -341,9 +385,17 @@ export async function runModelInference(
         signal: controller.signal,
       });
       if (!res.ok) throw new Error(`Ollama inference failed: HTTP ${res.status}`);
-      const data = (await res.json()) as { message?: { content?: string }; model?: string; error?: string };
+      const data = (await res.json()) as {
+        message?: { content?: string };
+        model?: string;
+        error?: string;
+        eval_count?: number;
+      };
       if (data.error) throw new Error(data.error);
-      return { content: data.message?.content || '', model: data.model || model.name, durationMs: Date.now() - started };
+      return withThroughput(
+        { content: data.message?.content || '', model: data.model || model.name, durationMs: Date.now() - started },
+        typeof data.eval_count === 'number' ? data.eval_count : null
+      );
     }
     const base = model.baseUrl.replace(/\/+$/, '');
     const headers: Record<string, string> = { 'content-type': 'application/json' };
@@ -360,6 +412,7 @@ export async function runModelInference(
     if (raw.trimStart().startsWith('data:') || (res.headers.get('content-type') || '').includes('text/event-stream')) {
       // Some OpenAI-compatible gateways always emit SSE frames.
       let content = '';
+      let reportedTokens: number | null = null;
       for (const line of raw.split(/\r?\n/)) {
         if (!line.startsWith('data:')) continue;
         const payload = line.slice(5).trim();
@@ -368,26 +421,27 @@ export async function runModelInference(
           const frame = JSON.parse(payload) as {
             choices?: Array<{ delta?: { content?: string }; message?: { content?: string } }>;
             error?: { message?: string };
+            usage?: Record<string, unknown>;
           };
           if (frame.error?.message) throw new Error(frame.error.message);
           content += frame.choices?.[0]?.delta?.content ?? frame.choices?.[0]?.message?.content ?? '';
+          reportedTokens = usageTokens(frame) ?? reportedTokens;
         } catch (err) {
           if (err instanceof SyntaxError) continue;
           throw err;
         }
       }
-      return { content, model: model.name, durationMs: Date.now() - started };
+      return withThroughput({ content, model: model.name, durationMs: Date.now() - started }, reportedTokens);
     }
     const data = JSON.parse(raw) as {
       choices?: Array<{ message?: { content?: string } }>;
       error?: { message?: string };
     };
     if (data.error?.message) throw new Error(data.error.message);
-    return {
-      content: data.choices?.[0]?.message?.content || '',
-      model: model.name,
-      durationMs: Date.now() - started,
-    };
+    return withThroughput(
+      { content: data.choices?.[0]?.message?.content || '', model: model.name, durationMs: Date.now() - started },
+      usageTokens(data)
+    );
   } finally {
     clearTimeout(timer);
   }

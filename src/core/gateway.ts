@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { getAdapter } from '../adapters/index.js';
 import { DEFAULT_TIMEOUT_MS } from './config.js';
 import { ulid } from './ids.js';
+import { appendSample, seedSamplesFromSessions } from './metrics.js';
 import { decideModel, type ModelDecision } from './model-router.js';
 import {
   loadModelProviders,
@@ -46,6 +47,10 @@ export interface ChatMessage {
   runId?: string;
   taskId?: string;
   durationMs?: number;
+  completionTokens?: number;
+  tokensPerSecond?: number;
+  tokensEstimated?: boolean;
+  fallbackUsed?: boolean;
   error?: string;
 }
 
@@ -217,6 +222,10 @@ export class Gateway {
 
   constructor(private readonly opts: GatewayOptions) {
     this.sessions = new SessionStore(opts.dataDir);
+    const localProviders = loadModelProviders(opts.dataDir)
+      .filter((p) => p.local)
+      .map((p) => p.id);
+    seedSamplesFromSessions(join(opts.dataDir, 'sessions'), opts.dataDir, localProviders);
   }
 
   async getModelCatalog(refresh = false): Promise<ModelCatalog> {
@@ -234,7 +243,15 @@ export class Gateway {
     session: SessionRecord,
     prompt: string,
     opts: { maxBudgetMb?: number; timeoutMs?: number; cwd: string }
-  ): Promise<{ content: string; runId: string; taskId: string; durationMs: number }> {
+  ): Promise<{
+    content: string;
+    runId: string;
+    taskId: string;
+    durationMs: number;
+    completionTokens: number;
+    tokensPerSecond: number;
+    tokensEstimated: boolean;
+  }> {
     const virtual = virtualAgentForModel(model);
     const spec: TaskSpec = {
       version: 1,
@@ -279,9 +296,27 @@ export class Gateway {
         error: undefined,
       });
       this.opts.registry.updateTask(task.id, 'succeeded', `model:${model.providerId}`, decision);
-      this.opts.trace.writeMeta(run.id, { modelId: model.id, executionMode: 'model-inference' });
-      this.opts.trace.event(run.id, 'inference.finished', { durationMs: result.durationMs });
-      return { content: result.content, runId: run.id, taskId: task.id, durationMs: result.durationMs };
+      this.opts.trace.writeMeta(run.id, {
+        modelId: model.id,
+        executionMode: 'model-inference',
+        completionTokens: result.completionTokens,
+        tokensPerSecond: result.tokensPerSecond,
+        tokensEstimated: result.tokensEstimated,
+      });
+      this.opts.trace.event(run.id, 'inference.finished', {
+        durationMs: result.durationMs,
+        completionTokens: result.completionTokens,
+        tokensPerSecond: result.tokensPerSecond,
+      });
+      return {
+        content: result.content,
+        runId: run.id,
+        taskId: task.id,
+        durationMs: result.durationMs,
+        completionTokens: result.completionTokens,
+        tokensPerSecond: result.tokensPerSecond,
+        tokensEstimated: result.tokensEstimated,
+      };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       this.opts.registry.finishRun(run.id, {
@@ -493,6 +528,9 @@ export class Gateway {
     let taskId: string | undefined;
     let durationMs = 0;
     let error: string | undefined;
+    let completionTokens: number | undefined;
+    let tokensPerSecond: number | undefined;
+    let tokensEstimated: boolean | undefined;
     const started = Date.now();
     try {
       if (executionMode === 'agent-dispatch' && agent) {
@@ -516,6 +554,9 @@ export class Gateway {
         runId = out.runId;
         taskId = out.taskId;
         durationMs = out.durationMs;
+        completionTokens = out.completionTokens;
+        tokensPerSecond = out.tokensPerSecond;
+        tokensEstimated = out.tokensEstimated;
       } else {
         throw new Error('no local or cloud model available; configure a model provider or add an agent');
       }
@@ -536,11 +577,36 @@ export class Gateway {
       runId,
       taskId,
       durationMs,
+      completionTokens,
+      tokensPerSecond,
+      tokensEstimated,
+      fallbackUsed: modelDecision.fallbackUsed,
       error,
     };
     session.messages.push(assistant);
     session.updatedAt = new Date().toISOString();
     this.sessions.save(session);
+    if (executionMode === 'model-inference' && model) {
+      appendSample(
+        {
+          at: assistant.createdAt,
+          sessionId: session.id,
+          policy,
+          modelId: model.id,
+          providerId: model.providerId,
+          local: model.local,
+          fallbackUsed: modelDecision.fallbackUsed,
+          executionMode,
+          durationMs,
+          completionTokens: completionTokens ?? 0,
+          tokensPerSecond: tokensPerSecond ?? 0,
+          tokensEstimated: tokensEstimated ?? true,
+          error,
+          promptPreview: prompt.slice(0, 80),
+        },
+        this.opts.dataDir
+      );
+    }
     return { session, message: assistant, modelDecision, agentDecision, executionMode, fallbackUsed: modelDecision.fallbackUsed };
   }
 }

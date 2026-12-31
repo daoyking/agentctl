@@ -36,6 +36,7 @@
         <button class="nav-item active" data-view="workspace"><span class="nav-ico">◈</span> 任务工作台</button>
         <button class="nav-item" data-view="agents"><span class="nav-ico">⬡</span> 本机 Agent</button>
         <button class="nav-item" data-view="models"><span class="nav-ico">◉</span> 模型库与云接入</button>
+        <button class="nav-item" data-view="compare"><span class="nav-ico">◐</span> 本地 / 云对比</button>
         <button class="nav-item" data-view="ops"><span class="nav-ico">▤</span> 调度与运维</button>
       </nav>
 
@@ -133,6 +134,11 @@
                 <div id="ctx-decision"><div class="empty small">发送任务后显示模型与 Agent 打分</div></div>
               </div>
               <div class="ctx-card">
+                <div class="ctx-title">本地 / 云实时对比</div>
+                <div id="ctx-compare"><div class="empty small">—</div></div>
+                <button class="btn ghost tiny" id="btn-open-compare" style="margin-top:8px">打开对比面板 →</button>
+              </div>
+              <div class="ctx-card">
                 <div class="ctx-title">调度压力</div>
                 <div id="ctx-scheduler"><div class="empty small">—</div></div>
               </div>
@@ -213,6 +219,53 @@
               <button class="btn primary" type="submit">保存 Provider</button>
             </form>
           </details>
+        </div>
+      </section>
+
+      <!-- VIEW: compare (local inference vs cloud fallback) -->
+      <section class="view" id="view-compare">
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <h3>本地推理 / 云降级 · 实时对比</h3>
+              <p class="sub">基于每次真实推理的 fallbackUsed 与输出吞吐（tok/s）；历史会话自动回填，新请求实时写入</p>
+            </div>
+            <div class="row-actions">
+              <button class="btn teal" id="btn-bench-local">▶ 跑本地推理</button>
+              <button class="btn warn" id="btn-bench-cloud">▶ 跑云降级</button>
+              <button class="btn ghost" id="btn-refresh-metrics">↻ 刷新</button>
+            </div>
+          </div>
+          <div class="stat-strip" id="cmp-stats"></div>
+          <div class="live-status" id="cmp-live"></div>
+        </div>
+
+        <div class="compare-cards" id="cmp-cards"></div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <div><h3>输出吞吐走势（tok/s）</h3><p class="sub">青色 = 本地推理 · 橙色 = 云模型 · 柱顶警示圈 = fallbackUsed=true</p></div>
+          </div>
+          <div id="cmp-chart"></div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <div><h3>fallbackUsed 状态带</h3><p class="sub">按时间顺序展示最近 40 次请求的路由路径与降级标记，悬停查看详情</p></div>
+          </div>
+          <div id="cmp-strip" class="cmp-strip-wrap"></div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <div><h3>推理样本明细</h3><p class="sub">带 ~ 的 token 数表示 provider 未返回 usage，按中英文字符估算</p></div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>时间</th><th>策略</th><th>模型</th><th>路径</th><th>fallbackUsed</th><th>输出 token</th><th>吞吐 tok/s</th><th>延迟</th></tr></thead>
+              <tbody id="cmp-table"></tbody>
+            </table>
+          </div>
         </div>
       </section>
 

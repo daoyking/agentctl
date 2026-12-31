@@ -33,9 +33,11 @@ const state = {
   models: null,
   providers: [],
   sessions: [],
+  metrics: null,
   activeSession: null,
   lastDecision: null,
   busy: false,
+  compareBusy: false,
   contextOpen: true,
 };
 
@@ -61,32 +63,37 @@ function setView(view) {
     workspace: ['UNIFIED LOCAL-FIRST ENTRY', '任务工作台'],
     agents: ['LOCAL AGENT REGISTRY', '本机 Agent'],
     models: ['LOCAL-FIRST MODEL LAYER', '模型库与云接入'],
+    compare: ['LOCAL VS CLOUD TELEMETRY', '本地 / 云实时对比'],
     ops: ['SCHEDULER & OBSERVABILITY', '调度与运维'],
   };
   $('#view-eyebrow').textContent = titles[view][0];
   $('#view-title').textContent = titles[view][1];
   if (view === 'agents') renderAgents();
   if (view === 'models') renderModels();
+  if (view === 'compare') loadMetrics();
   if (view === 'ops') renderOps();
 }
 
 async function refreshAll() {
-  const [snapshot, models, providers, sessions] = await Promise.all([
+  const [snapshot, models, providers, sessions, metrics] = await Promise.all([
     api('/api/snapshot'),
     api(`/api/models?policy=${encodeURIComponent(state.policy)}`),
     api('/api/providers'),
     api('/api/sessions'),
+    api('/api/metrics').catch(() => null),
   ]);
   state.snapshot = snapshot;
   state.models = models;
   state.providers = providers;
   state.sessions = sessions;
+  if (metrics) state.metrics = metrics;
   renderSelectors();
   renderSessions();
   renderContext();
   renderRailMeta();
   if (state.view === 'agents') renderAgents();
   if (state.view === 'models') renderModels();
+  if (state.view === 'compare') renderCompare();
   if (state.view === 'ops') renderOps();
 }
 
@@ -333,6 +340,18 @@ function renderContext() {
     `;
   }
 
+  const m = state.metrics;
+  if (m) {
+    const lc = m.local?.avgTps ?? 0;
+    const cc = m.cloud?.avgTps ?? 0;
+    $('#ctx-compare').innerHTML = `
+      <div class="kv"><span class="k">本地样本 / 均速</span><span class="v" style="color:var(--teal)">${m.localCount} · ${lc} tok/s</span></div>
+      <div class="kv"><span class="k">云样本 / 均速</span><span class="v" style="color:var(--warn)">${m.cloudCount} · ${cc} tok/s</span></div>
+      <div class="kv"><span class="k">fallbackUsed</span><span class="v" style="color:${m.fallbackRate > 0 ? 'var(--warn)' : 'var(--ok)'}">${m.fallbackCount} / ${m.total} (${m.fallbackRate}%)</span></div>
+      ${m.speedupRatio !== null ? `<div class="kv"><span class="k">本地 / 云吞吐比</span><span class="v">${m.speedupRatio}×</span></div>` : ''}
+    `;
+  }
+
   const s = state.snapshot?.scheduler;
   if (s) {
     const ratio = Math.round((s.pressureRatio ?? (s.maxConcurrency ? s.activeCount / s.maxConcurrency : 0)) * 100);
@@ -348,6 +367,157 @@ function renderContext() {
   $('#ctx-alerts').innerHTML = alerts.length
     ? alerts.map((a) => `<div class="alert-item">${badge(a.level || 'warning', a.level === 'critical' ? 'crit' : 'warn')} <span class="code">${esc(a.code || a.type || '')}</span><div class="muted">${esc(a.message || '')}</div></div>`).join('')
     : '<div class="empty small">无告警</div>';
+}
+
+/* ---- Local vs Cloud comparison view ---- */
+async function loadMetrics() {
+  try {
+    state.metrics = await api(`/api/metrics?policy=${encodeURIComponent(state.policy)}`);
+    renderCompare();
+    renderContext();
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+function fmtTps(v) {
+  return typeof v === 'number' ? `${v.toFixed(1)}` : '—';
+}
+
+function compareCard(title, kind, stats, count, ratio) {
+  const cls = kind === 'local' ? 'teal' : 'warn';
+  const accent = kind === 'local' ? 'var(--teal)' : 'var(--warn)';
+  return `
+    <div class="cmp-card ${kind}">
+      <div class="cmp-card-head">
+        <div>
+          <div class="cmp-card-title">${title}</div>
+          <div class="cmp-card-sub">${count} 次真实推理样本</div>
+        </div>
+        ${badge(kind === 'local' ? '本地命中 · fallbackUsed=false' : '云路径 · 含降级', cls)}
+      </div>
+      <div class="cmp-tps"><span style="color:${accent}">${fmtTps(stats.avgTps)}</span><small> tok/s 平均吞吐</small></div>
+      <div class="cmp-bar"><span style="width:${Math.max(0, Math.min(100, ratio))}%;background:${accent}"></span></div>
+      <div class="cmp-metrics">
+        <div><span>峰值 tok/s</span><b>${fmtTps(stats.maxTps)}</b></div>
+        <div><span>最低 tok/s</span><b>${fmtTps(stats.minTps)}</b></div>
+        <div><span>平均延迟</span><b>${stats.avgDurationMs} ms</b></div>
+        <div><span>平均输出 token</span><b>${stats.avgTokens}</b></div>
+        <div><span>累计输出 token</span><b>${stats.totalTokens}</b></div>
+      </div>
+    </div>
+  `;
+}
+
+function renderCompareChart(timeline) {
+  if (!timeline.length) return '<div class="empty small">暂无推理样本，点击右上角按钮触发一次本地推理与云降级对照</div>';
+  const width = 1000;
+  const height = 190;
+  const pad = { l: 38, r: 14, t: 18, b: 34 };
+  const innerW = width - pad.l - pad.r;
+  const innerH = height - pad.t - pad.b;
+  const maxTps = Math.max(10, ...timeline.map((s) => s.tokensPerSecond));
+  const axisMax = Math.ceil(maxTps / 10) * 10;
+  const slot = innerW / timeline.length;
+  const barW = Math.max(4, Math.min(26, slot * 0.66));
+  const ticks = [0, 0.25, 0.5, 0.75, 1].map((f) => Math.round(axisMax * f * 10) / 10);
+  const grid = ticks.map((t) => {
+    const y = pad.t + innerH - (t / axisMax) * innerH;
+    return `<line x1="${pad.l}" y1="${y.toFixed(1)}" x2="${width - pad.r}" y2="${y.toFixed(1)}" stroke="var(--border-soft)" stroke-width="1"/>
+      <text x="${pad.l - 7}" y="${(y + 4).toFixed(1)}" text-anchor="end" fill="var(--muted)" font-size="10" font-family="var(--mono)">${t}</text>`;
+  }).join('');
+  const bars = timeline.map((s, i) => {
+    const x = pad.l + i * slot + (slot - barW) / 2;
+    const h = Math.max(2, (s.tokensPerSecond / axisMax) * innerH);
+    const y = pad.t + innerH - h;
+    const color = s.local ? 'var(--teal)' : 'var(--warn)';
+    const tip = `${fmtTime(s.at)} | ${s.policy} | ${s.modelId || '-'} | ${s.tokensPerSecond} tok/s | fallbackUsed=${s.fallbackUsed}`;
+    const mark = s.fallbackUsed
+      ? `<circle cx="${(x + barW / 2).toFixed(1)}" cy="${(y - 7).toFixed(1)}" r="3.5" fill="none" stroke="var(--crit)" stroke-width="1.6"/>`
+      : '';
+    const label = i % Math.ceil(timeline.length / 8) === 0
+      ? `<text x="${(x + barW / 2).toFixed(1)}" y="${height - 10}" text-anchor="middle" fill="var(--muted)" font-size="10" font-family="var(--mono)">${new Date(s.at).toLocaleTimeString('zh-CN', { hour12: false })}</text>`
+      : '';
+    return `<g><title>${esc(tip)}</title><rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="3" fill="${color}" opacity=".88"/>${mark}${label}</g>`;
+  }).join('');
+  return `<div class="table-wrap"><svg viewBox="0 0 ${width} ${height}" style="width:100%;min-width:640px;display:block">${grid}${bars}</svg></div>`;
+}
+
+function renderCompare() {
+  const m = state.metrics;
+  if (!m) return;
+  const ls = m.local ?? { count: 0, avgTps: 0, maxTps: 0, minTps: 0, avgDurationMs: 0, avgTokens: 0, totalTokens: 0 };
+  const cs = m.cloud ?? { count: 0, avgTps: 0, maxTps: 0, minTps: 0, avgDurationMs: 0, avgTokens: 0, totalTokens: 0 };
+  const maxAvg = Math.max(1, ls.avgTps, cs.avgTps);
+  $('#cmp-stats').innerHTML = `
+    <div class="stat"><div class="n">${m.total}</div><div class="l">推理样本总数</div></div>
+    <div class="stat"><div class="n" style="color:var(--teal)">${m.localCount}</div><div class="l">本地推理次数</div></div>
+    <div class="stat"><div class="n" style="color:var(--warn)">${m.cloudCount}</div><div class="l">云模型次数</div></div>
+    <div class="stat"><div class="n" style="color:${m.fallbackRate ? 'var(--warn)' : 'var(--ok)'}">${m.fallbackRate}%</div><div class="l">fallbackUsed 占比 (${m.fallbackCount})</div></div>
+    <div class="stat"><div class="n">${m.speedupRatio !== null ? m.speedupRatio + '×' : '—'}</div><div class="l">本地 / 云平均吞吐比</div></div>
+  `;
+  const d = m.decision;
+  $('#cmp-live').innerHTML = `
+    <div class="kv"><span class="k">当前策略</span><span class="v">${esc(m.policy)}</span></div>
+    <div class="kv"><span class="k">实时路由选中</span><span class="v">${esc(d?.selected?.id || '无可用模型')}</span></div>
+    <div class="kv"><span class="k">当前 fallbackUsed</span><span class="v" style="color:${d?.fallbackUsed ? 'var(--warn)' : 'var(--teal)'}">${d?.fallbackUsed ? 'true · 云降级' : 'false · 本地命中'}</span></div>
+    <div class="kv"><span class="k">路由依据</span><span class="v">${esc(d?.reason || '-')}</span></div>
+  `;
+  $('#cmp-cards').innerHTML =
+    compareCard('本地推理', 'local', ls, m.localCount, (ls.avgTps / maxAvg) * 100) +
+    compareCard('云模型 / 降级', 'cloud', cs, m.cloudCount, (cs.avgTps / maxAvg) * 100);
+  $('#cmp-chart').innerHTML = renderCompareChart(m.timeline ?? []);
+  const strip = (m.timeline ?? []).map((s) => {
+    const color = s.local ? 'var(--teal)' : s.fallbackUsed ? 'var(--warn)' : 'var(--indigo)';
+    const border = s.fallbackUsed ? 'var(--crit)' : 'transparent';
+    const tip = `${fmtTime(s.at)} | ${s.modelId || '-'} | ${s.tokensPerSecond} tok/s | fallbackUsed=${s.fallbackUsed}`;
+    return `<span class="cmp-slot" title="${esc(tip)}" style="background:${color};border-color:${border}"></span>`;
+  }).join('');
+  $('#cmp-strip').innerHTML = strip || '<div class="empty small">暂无数据</div>';
+  $('#cmp-table').innerHTML = (m.recent ?? []).length
+    ? m.recent.map((s) => `
+      <tr>
+        <td class="code">${fmtTime(s.at)}</td>
+        <td>${badge(s.policy, s.local ? 'teal' : 'warn')}</td>
+        <td class="code">${esc(s.modelId || '-')}</td>
+        <td>${s.local ? badge('本地推理', 'teal') : badge(s.fallbackUsed ? '云降级' : '云模型', 'warn')}</td>
+        <td class="mono" style="color:${s.fallbackUsed ? 'var(--warn)' : 'var(--ok)'}">${s.fallbackUsed ? 'true' : 'false'}</td>
+        <td class="code">${s.completionTokens}${s.tokensEstimated ? ' ~' : ''}</td>
+        <td class="code" style="color:${s.local ? 'var(--teal)' : 'var(--warn)'}">${fmtTps(s.tokensPerSecond)}</td>
+        <td class="code">${s.durationMs} ms</td>
+      </tr>
+    `).join('')
+    : '<tr><td colspan="8"><div class="empty small">暂无样本</div></td></tr>';
+}
+
+async function runBench(policy) {
+  if (state.compareBusy) return;
+  state.compareBusy = true;
+  const btn = policy === 'local-only' ? $('#btn-bench-local') : $('#btn-bench-cloud');
+  const prev = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '推理中…';
+  try {
+    const result = await api('/api/chat', {
+      method: 'POST',
+      body: JSON.stringify({
+        prompt: '用一句话解释「本地优先模型路由」的价值。',
+        mode: 'auto',
+        policy,
+        sideEffects: 'none',
+      }),
+    });
+    const msg = result.message || {};
+    toast(`${policy} → ${msg.modelId || '-'} · ${fmtTps(msg.tokensPerSecond)} tok/s · fallbackUsed=${result.fallbackUsed}`);
+    await loadMetrics();
+    await refreshAll();
+  } catch (err) {
+    toast(`${policy} 对照失败：${err.message}`, true);
+  } finally {
+    state.compareBusy = false;
+    btn.disabled = false;
+    btn.textContent = prev;
+  }
 }
 
 /* ---- Agents view ---- */
@@ -607,6 +777,10 @@ function bindGlobal() {
     } catch (err) { toast(err.message, true); }
   });
   $('#provider-form').addEventListener('submit', submitProvider);
+  $('#btn-open-compare').addEventListener('click', () => setView('compare'));
+  $('#btn-bench-local').addEventListener('click', () => runBench('local-only'));
+  $('#btn-bench-cloud').addEventListener('click', () => runBench('cloud-only'));
+  $('#btn-refresh-metrics').addEventListener('click', loadMetrics);
   $('#btn-stress').addEventListener('click', runStress);
   $('#btn-clear-alerts').addEventListener('click', async () => {
     try {
@@ -622,12 +796,17 @@ async function init() {
   try {
     await refreshAll();
     renderMessages();
+    const initialView = new URLSearchParams(location.search).get('view');
+    if (initialView && $('#view-' + initialView)) setView(initialView);
   } catch (err) {
     toast(`初始化失败：${err.message}`, true);
   }
   setInterval(() => {
-    if (!state.busy && state.view === 'workspace') {
+    if (state.busy) return;
+    if (state.view === 'workspace') {
       api('/api/snapshot').then((s) => { state.snapshot = s; renderContext(); renderRailMeta(); }).catch(() => {});
+    } else if (state.view === 'compare' && !state.compareBusy) {
+      loadMetrics();
     }
   }, 15_000);
 }

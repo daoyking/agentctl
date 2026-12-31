@@ -164,10 +164,11 @@ llama-server -m ~/.local/share/agentctl/models/jindy-local-q4_k_m.gguf \
 
 主界面布局（Orca 式工作台）：
 
-- **左侧栏**：会话列表、本机 Agent、模型库、调度监控与运维视图入口
+- **左侧栏**：会话列表、本机 Agent、模型库、本地 / 云对比、调度监控与运维视图入口
 - **中央**：统一任务输入框 + 消息流，`auto / model / agent` 模式与 `local-first / local-only / auto / cloud-only` 策略芯片一键切换
-- **右侧上下文**：本次选中的模型、Agent、路由打分依据、执行轨迹与运行 ID
+- **右侧上下文**：本次选中的模型、Agent、路由打分依据、执行轨迹、运行 ID 与本地/云均速摘要
 - **模型库**：本地/云 provider 探测状态、模型能力标签、已加载状态，支持添加/删除 provider
+- **本地 / 云对比**（`/api/metrics`）：每次真实推理自动采集 `fallbackUsed`、输出 token 与吞吐（tok/s），持久化到 `metrics.jsonl`；首次打开自动从既有会话回填历史样本。支持「▶ 跑本地推理 / ▶ 跑云降级」一键对照，展示本地与云平均吞吐、延迟、峰值、吞吐走势图、fallbackUsed 状态带与样本明细；带 `~` 的 token 数表示 provider 未返回 usage、按中英文字符估算
 - **运维视图**（二级标签）：调度压力与告警时间线、Agent 注册表与路由模拟、运行日志、压测配置与压力采样图、计划与批次回放
 
 `--register-agenthub` 会把 `http://127.0.0.1:<port>` 幂等写入 `~/Library/Application Support/AgentHub/platforms.json`（`id: agentctl`），启动 `agenthub` 后即可在侧边栏「我添加的」中以独立 WebView 标签页打开，无需改动 Tauri Rust 代码或重新编译桌面壳。
@@ -254,7 +255,7 @@ artifacts:
 ```
 src/
   core/      types · config · ids · registry · discovery · router · scheduler · alerts · stress · trace
-             models · model-router · gateway（本地优先模型层与统一任务入口）
+             models · model-router · gateway · metrics（本地优先模型层、统一入口与推理指标）
   adapters/  base · stdio · http · mcp
   cli/       index · spec · format · ui（loopback HTTP 工作台服务）
   tui/       app · render · state
