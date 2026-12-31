@@ -118,6 +118,30 @@ npm run build
 
 默认策略 `local-first`：本机 Ollama 有模型时优先本地推理；模型缓存为空或超出预算时自动降级云模型，并在消息与运行元数据中标注降级原因。开 `local-only` 可强制断网级本地运行。
 
+### 纯 `local-only` 真推理演示（llama.cpp + 本地权重）
+
+无需外网、无需 Ollama 模型缓存：把本机已有的 Qwen2/Qwen2.5 HuggingFace safetensors 权重离线转成 GGUF，用 `llama-quantize` 压到 Q4_K_M，再由 `llama-server` 以 OpenAI 兼容接口挂载。
+
+```bash
+# 1) 仅用 numpy + safetensors 转换（不依赖 torch / transformers）
+python3 scripts/convert-hf-to-gguf-numpy.py \
+  --src /path/to/fused/jindy-local-f16 \
+  --tokenizer /path/to/fused/jindy-local-q8/tokenizer.json \
+  --out ~/.local/share/agentctl/models/jindy-local-f16.gguf
+
+# 2) 量化为 Q4_K_M（约 2.0 GB / 4.94 BPW），随后可删除中间 F16 GGUF
+llama-quantize ~/.local/share/agentctl/models/jindy-local-f16.gguf \
+  ~/.local/share/agentctl/models/jindy-local-q4_k_m.gguf Q4_K_M
+
+# 3) 启动 llama.cpp 与工作台，一键跑完四步 local-only 验收
+llama-server -m ~/.local/share/agentctl/models/jindy-local-q4_k_m.gguf \
+  --alias jindy-local-q4 --host 127.0.0.1 --port 8080 -c 2048 --n-gpu-layers 99
+./dist/cli/index.js ui --port 4173
+./scripts/demo-local-only.sh
+```
+
+验收脚本会依次检查 `/v1/models`、`models --policy local-only`（`fallbackUsed=false`、选中 `llamacpp:*`）、CLI `chat --policy local-only` 与工作台 `POST /api/chat`（`policy=local-only`）。实测 Apple Silicon 上 Q4_K_M 推理约 50 tok/s、单轮 0.6–0.8s，全程零云请求。
+
 全局资源参数（对所有命令生效，批次内可在 YAML 覆盖）：
 
 | 参数 | 说明 |
