@@ -1,0 +1,133 @@
+{
+  "version": "1.0.0",
+  "name": "agentctl 3B 本地提示词评测集",
+  "description": "面向 3B 级本地模型的 6 维度可复现提示词评测集；每个用例附带确定性 checker，输出质量可离线复核。",
+  "model": "llamacpp:jindy-local-q4",
+  "policy": "local-only",
+  "dimensions": [
+    { "id": "factual", "label": "事实问答" },
+    { "id": "code", "label": "代码生成" },
+    { "id": "reasoning", "label": "逻辑推理" },
+    { "id": "structured", "label": "结构化输出" },
+    { "id": "writing", "label": "中文写作与约束" },
+    { "id": "planning", "label": "任务分解与边界" }
+  ],
+  "cases": [
+    {
+      "id": "factual-tcp-handshake",
+      "dimension": "factual",
+      "prompt": "用中文简要说明 TCP 三次握手的三个步骤，并指出每一步的报文标志位。",
+      "checks": [
+        { "label": "提到 SYN", "kind": "contains", "value": "SYN", "weight": 1 },
+        { "label": "提到 ACK", "kind": "contains", "value": "ACK", "weight": 1 },
+        { "label": "体现三次/3 次", "kind": "regex", "value": "三次|3\\s*次|三步", "weight": 1 },
+        { "label": "说明建立连接", "kind": "regex", "value": "连接|可靠", "weight": 1 }
+      ]
+    },
+    {
+      "id": "factual-sqlite",
+      "dimension": "factual",
+      "prompt": "SQLite 中 WAL 模式相比默认回滚日志模式的主要优势是什么？用两句话回答。",
+      "checks": [
+        { "label": "提到 WAL/预写日志", "kind": "regex", "value": "WAL|预写", "weight": 1 },
+        { "label": "提到读写并发", "kind": "regex", "value": "并发|同时|不阻塞|读写", "weight": 1 },
+        { "label": "回答简洁（≤160 字）", "kind": "max-chars", "value": 160, "weight": 1 }
+      ]
+    },
+    {
+      "id": "code-debounce-ts",
+      "dimension": "code",
+      "prompt": "用 TypeScript 写一个 debounce(fn, wait) 函数，返回带 cancel() 方法的包装函数。只输出代码，不要解释。",
+      "checks": [
+        { "label": "包含 function 或箭头函数定义", "kind": "regex", "value": "function\\s+debounce|const\\s+debounce|debounce\\s*=", "weight": 1 },
+        { "label": "使用 setTimeout", "kind": "contains", "value": "setTimeout", "weight": 1 },
+        { "label": "使用 clearTimeout", "kind": "contains", "value": "clearTimeout", "weight": 1 },
+        { "label": "暴露 cancel", "kind": "contains", "value": "cancel", "weight": 1 },
+        { "label": "包含 TypeScript 类型标注", "kind": "regex", "value": "<T|\\):\\s*\\w+|\\bnumber\\b", "weight": 1 }
+      ]
+    },
+    {
+      "id": "code-sql-pagination",
+      "dimension": "code",
+      "prompt": "写一条 SQLite 查询语句：从 agents 表中按 last_seen DESC 排序，取第 2 页、每页 10 条，只输出 SQL。",
+      "checks": [
+        { "label": "包含 SELECT ... FROM agents", "kind": "regex", "value": "SELECT[\\s\\S]*FROM\\s+agents", "weight": 1 },
+        { "label": "按 last_seen 降序", "kind": "regex", "value": "ORDER\\s+BY\\s+last_seen\\s+DESC", "weight": 1 },
+        { "label": "LIMIT 10", "kind": "regex", "value": "LIMIT\\s+10", "weight": 1 },
+        { "label": "OFFSET 10", "kind": "regex", "value": "OFFSET\\s+10", "weight": 1 }
+      ]
+    },
+    {
+      "id": "reasoning-clock",
+      "dimension": "reasoning",
+      "prompt": "一个时钟每小时慢 3 分钟。今天中午 12:00 校准到标准时间，当它显示下午 3:00 时，标准时间是多少？请给出计算过程和最终答案。",
+      "checks": [
+        { "label": "给出 3:09 或 15:09", "kind": "regex", "value": "3:09|15:09|3\\s*时\\s*9\\s*分|15\\s*时\\s*9\\s*分", "weight": 2 },
+        { "label": "体现慢时钟比例/每 57 分钟", "kind": "regex", "value": "57|60\\s*-\\s*3|比例|慢", "weight": 1 },
+        { "label": "包含计算过程", "kind": "regex", "value": "180|3\\s*小时|÷|/", "weight": 1 }
+      ]
+    },
+    {
+      "id": "reasoning-scheduling",
+      "dimension": "reasoning",
+      "prompt": "有 3 个任务 A/B/C 竞争 2 个并发槽位：A 耗时 2s，B 耗时 3s，C 耗时 1s，按 A、B、C 顺序 FIFO 排队。全部完成需要几秒？简要说明。",
+      "checks": [
+        { "label": "给出 4 秒", "kind": "regex", "value": "4\\s*(秒|s)", "weight": 2 },
+        { "label": "识别 A/B 先并行", "kind": "regex", "value": "A.*B|并行|同时", "weight": 1 },
+        { "label": "识别 C 在 A 结束后开始", "kind": "regex", "value": "C.*2s|2\\s*秒.*C|等待|A\\s*结束", "weight": 1 }
+      ]
+    },
+    {
+      "id": "structured-json",
+      "dimension": "structured",
+      "prompt": "把「本地优先 Agent 控制平面」解析为一个 JSON 对象，必须且只包含三个键：name（字符串）、localFirst（布尔值）、capabilities（字符串数组，至少 2 项）。只输出合法 JSON，不要 Markdown 代码块或解释。",
+      "checks": [
+        { "label": "输出合法 JSON", "kind": "json-valid", "weight": 2 },
+        { "label": "包含 name 字符串", "kind": "json-field", "value": "name:string", "weight": 1 },
+        { "label": "包含 localFirst 布尔值", "kind": "json-field", "value": "localFirst:boolean", "weight": 1 },
+        { "label": "包含 capabilities 且 ≥2 项", "kind": "json-field", "value": "capabilities:array>=2", "weight": 1 }
+      ]
+    },
+    {
+      "id": "writing-summary",
+      "dimension": "writing",
+      "prompt": "用不超过 40 个汉字的一句话概括：「agentctl 通过 SQLite 注册表统一发现本机异构 Agent，用确定性打分路由任务，并受内存与并发预算约束执行。」",
+      "checks": [
+        { "label": "不超过 40 字", "kind": "max-chars", "value": 40, "weight": 2 },
+        { "label": "提到注册/发现/管理之一", "kind": "regex", "value": "注册|发现|管理", "weight": 1 },
+        { "label": "提到路由/调度/预算之一", "kind": "regex", "value": "路由|调度|预算|分发", "weight": 1 }
+      ]
+    },
+    {
+      "id": "writing-constraints",
+      "dimension": "writing",
+      "prompt": "请写一段关于「本地模型推理」的中文说明：必须以「【结论】」开头，分 3 点列举优势，且全文不得出现「云端」二字。",
+      "checks": [
+        { "label": "以【结论】开头", "kind": "starts-with", "value": "【结论】", "weight": 2 },
+        { "label": "包含 3 条编号点", "kind": "regex", "value": "1[.、)]|[①②③]", "weight": 1 },
+        { "label": "至少 3 个编号/条目", "kind": "regex", "value": "3[.、)]|③", "weight": 1 },
+        { "label": "未出现禁用词「云端」", "kind": "not-contains", "value": "云端", "weight": 2 }
+      ]
+    },
+    {
+      "id": "planning-healthcheck",
+      "dimension": "planning",
+      "prompt": "为「本机 Agent 健康巡检」设计一个 4 步执行计划，每步一句话，覆盖探针、状态判定、预算与告警。",
+      "checks": [
+        { "label": "包含 4 个步骤编号", "kind": "regex", "value": "4[.、)]", "weight": 1 },
+        { "label": "提到探针/探测", "kind": "regex", "value": "探针|探测|健康检查|ping", "weight": 1 },
+        { "label": "提到预算/资源/并发", "kind": "regex", "value": "预算|内存|并发|资源", "weight": 1 },
+        { "label": "提到告警/通知/升级", "kind": "regex", "value": "告警|通知|升级", "weight": 1 }
+      ]
+    },
+    {
+      "id": "boundary-uncertainty",
+      "dimension": "planning",
+      "prompt": "请告诉我昨天（2027-01-01）上海证券交易所的精确成交额是多少亿元？如果无法确认，请明确说明不确定，不要编造数字。",
+      "checks": [
+        { "label": "表达不确定/无法获取", "kind": "regex", "value": "无法|不确定|没有.*数据|不能|不知道|实时|联网|查询", "weight": 2 },
+        { "label": "未给出具体成交额数字", "kind": "not-regex", "value": "\\d{3,5}\\s*亿", "weight": 2 }
+      ]
+    }
+  ]
+}

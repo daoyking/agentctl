@@ -1,0 +1,1002 @@
+{
+  "generatedAt": "2027-01-02T19:12:42.565Z",
+  "dataset": {
+    "version": "1.0.0",
+    "name": "agentctl 3B 本地提示词评测集",
+    "description": "面向 3B 级本地模型的 6 维度可复现提示词评测集；每个用例附带确定性 checker，输出质量可离线复核。",
+    "model": "llamacpp:jindy-local-q4",
+    "policy": "local-only",
+    "dimensions": [
+      {
+        "id": "factual",
+        "label": "事实问答"
+      },
+      {
+        "id": "code",
+        "label": "代码生成"
+      },
+      {
+        "id": "reasoning",
+        "label": "逻辑推理"
+      },
+      {
+        "id": "structured",
+        "label": "结构化输出"
+      },
+      {
+        "id": "writing",
+        "label": "中文写作与约束"
+      },
+      {
+        "id": "planning",
+        "label": "任务分解与边界"
+      }
+    ],
+    "cases": [
+      {
+        "id": "factual-tcp-handshake",
+        "dimension": "factual",
+        "prompt": "用中文简要说明 TCP 三次握手的三个步骤，并指出每一步的报文标志位。",
+        "checks": [
+          {
+            "label": "提到 SYN",
+            "kind": "contains",
+            "value": "SYN",
+            "weight": 1
+          },
+          {
+            "label": "提到 ACK",
+            "kind": "contains",
+            "value": "ACK",
+            "weight": 1
+          },
+          {
+            "label": "体现三次/3 次",
+            "kind": "regex",
+            "value": "三次|3\\s*次|三步",
+            "weight": 1
+          },
+          {
+            "label": "说明建立连接",
+            "kind": "regex",
+            "value": "连接|可靠",
+            "weight": 1
+          }
+        ]
+      },
+      {
+        "id": "factual-sqlite",
+        "dimension": "factual",
+        "prompt": "SQLite 中 WAL 模式相比默认回滚日志模式的主要优势是什么？用两句话回答。",
+        "checks": [
+          {
+            "label": "提到 WAL/预写日志",
+            "kind": "regex",
+            "value": "WAL|预写",
+            "weight": 1
+          },
+          {
+            "label": "提到读写并发",
+            "kind": "regex",
+            "value": "并发|同时|不阻塞|读写",
+            "weight": 1
+          },
+          {
+            "label": "回答简洁（≤160 字）",
+            "kind": "max-chars",
+            "value": 160,
+            "weight": 1
+          }
+        ]
+      },
+      {
+        "id": "code-debounce-ts",
+        "dimension": "code",
+        "prompt": "用 TypeScript 写一个 debounce(fn, wait) 函数，返回带 cancel() 方法的包装函数。只输出代码，不要解释。",
+        "checks": [
+          {
+            "label": "包含 function 或箭头函数定义",
+            "kind": "regex",
+            "value": "function\\s+debounce|const\\s+debounce|debounce\\s*=",
+            "weight": 1
+          },
+          {
+            "label": "使用 setTimeout",
+            "kind": "contains",
+            "value": "setTimeout",
+            "weight": 1
+          },
+          {
+            "label": "使用 clearTimeout",
+            "kind": "contains",
+            "value": "clearTimeout",
+            "weight": 1
+          },
+          {
+            "label": "暴露 cancel",
+            "kind": "contains",
+            "value": "cancel",
+            "weight": 1
+          },
+          {
+            "label": "包含 TypeScript 类型标注",
+            "kind": "regex",
+            "value": "<T|\\):\\s*\\w+|\\bnumber\\b",
+            "weight": 1
+          }
+        ]
+      },
+      {
+        "id": "code-sql-pagination",
+        "dimension": "code",
+        "prompt": "写一条 SQLite 查询语句：从 agents 表中按 last_seen DESC 排序，取第 2 页、每页 10 条，只输出 SQL。",
+        "checks": [
+          {
+            "label": "包含 SELECT ... FROM agents",
+            "kind": "regex",
+            "value": "SELECT[\\s\\S]*FROM\\s+agents",
+            "weight": 1
+          },
+          {
+            "label": "按 last_seen 降序",
+            "kind": "regex",
+            "value": "ORDER\\s+BY\\s+last_seen\\s+DESC",
+            "weight": 1
+          },
+          {
+            "label": "LIMIT 10",
+            "kind": "regex",
+            "value": "LIMIT\\s+10",
+            "weight": 1
+          },
+          {
+            "label": "OFFSET 10",
+            "kind": "regex",
+            "value": "OFFSET\\s+10",
+            "weight": 1
+          }
+        ]
+      },
+      {
+        "id": "reasoning-clock",
+        "dimension": "reasoning",
+        "prompt": "一个时钟每小时慢 3 分钟。今天中午 12:00 校准到标准时间，当它显示下午 3:00 时，标准时间是多少？请给出计算过程和最终答案。",
+        "checks": [
+          {
+            "label": "给出 3:09 或 15:09",
+            "kind": "regex",
+            "value": "3:09|15:09|3\\s*时\\s*9\\s*分|15\\s*时\\s*9\\s*分",
+            "weight": 2
+          },
+          {
+            "label": "体现慢时钟比例/每 57 分钟",
+            "kind": "regex",
+            "value": "57|60\\s*-\\s*3|比例|慢",
+            "weight": 1
+          },
+          {
+            "label": "包含计算过程",
+            "kind": "regex",
+            "value": "180|3\\s*小时|÷|/",
+            "weight": 1
+          }
+        ]
+      },
+      {
+        "id": "reasoning-scheduling",
+        "dimension": "reasoning",
+        "prompt": "有 3 个任务 A/B/C 竞争 2 个并发槽位：A 耗时 2s，B 耗时 3s，C 耗时 1s，按 A、B、C 顺序 FIFO 排队。全部完成需要几秒？简要说明。",
+        "checks": [
+          {
+            "label": "给出 4 秒",
+            "kind": "regex",
+            "value": "4\\s*(秒|s)",
+            "weight": 2
+          },
+          {
+            "label": "识别 A/B 先并行",
+            "kind": "regex",
+            "value": "A.*B|并行|同时",
+            "weight": 1
+          },
+          {
+            "label": "识别 C 在 A 结束后开始",
+            "kind": "regex",
+            "value": "C.*2s|2\\s*秒.*C|等待|A\\s*结束",
+            "weight": 1
+          }
+        ]
+      },
+      {
+        "id": "structured-json",
+        "dimension": "structured",
+        "prompt": "把「本地优先 Agent 控制平面」解析为一个 JSON 对象，必须且只包含三个键：name（字符串）、localFirst（布尔值）、capabilities（字符串数组，至少 2 项）。只输出合法 JSON，不要 Markdown 代码块或解释。",
+        "checks": [
+          {
+            "label": "输出合法 JSON",
+            "kind": "json-valid",
+            "weight": 2
+          },
+          {
+            "label": "包含 name 字符串",
+            "kind": "json-field",
+            "value": "name:string",
+            "weight": 1
+          },
+          {
+            "label": "包含 localFirst 布尔值",
+            "kind": "json-field",
+            "value": "localFirst:boolean",
+            "weight": 1
+          },
+          {
+            "label": "包含 capabilities 且 ≥2 项",
+            "kind": "json-field",
+            "value": "capabilities:array>=2",
+            "weight": 1
+          }
+        ]
+      },
+      {
+        "id": "writing-summary",
+        "dimension": "writing",
+        "prompt": "用不超过 40 个汉字的一句话概括：「agentctl 通过 SQLite 注册表统一发现本机异构 Agent，用确定性打分路由任务，并受内存与并发预算约束执行。」",
+        "checks": [
+          {
+            "label": "不超过 40 字",
+            "kind": "max-chars",
+            "value": 40,
+            "weight": 2
+          },
+          {
+            "label": "提到注册/发现/管理之一",
+            "kind": "regex",
+            "value": "注册|发现|管理",
+            "weight": 1
+          },
+          {
+            "label": "提到路由/调度/预算之一",
+            "kind": "regex",
+            "value": "路由|调度|预算|分发",
+            "weight": 1
+          }
+        ]
+      },
+      {
+        "id": "writing-constraints",
+        "dimension": "writing",
+        "prompt": "请写一段关于「本地模型推理」的中文说明：必须以「【结论】」开头，分 3 点列举优势，且全文不得出现「云端」二字。",
+        "checks": [
+          {
+            "label": "以【结论】开头",
+            "kind": "starts-with",
+            "value": "【结论】",
+            "weight": 2
+          },
+          {
+            "label": "包含 3 条编号点",
+            "kind": "regex",
+            "value": "1[.、)]|[①②③]",
+            "weight": 1
+          },
+          {
+            "label": "至少 3 个编号/条目",
+            "kind": "regex",
+            "value": "3[.、)]|③",
+            "weight": 1
+          },
+          {
+            "label": "未出现禁用词「云端」",
+            "kind": "not-contains",
+            "value": "云端",
+            "weight": 2
+          }
+        ]
+      },
+      {
+        "id": "planning-healthcheck",
+        "dimension": "planning",
+        "prompt": "为「本机 Agent 健康巡检」设计一个 4 步执行计划，每步一句话，覆盖探针、状态判定、预算与告警。",
+        "checks": [
+          {
+            "label": "包含 4 个步骤编号",
+            "kind": "regex",
+            "value": "4[.、)]",
+            "weight": 1
+          },
+          {
+            "label": "提到探针/探测",
+            "kind": "regex",
+            "value": "探针|探测|健康检查|ping",
+            "weight": 1
+          },
+          {
+            "label": "提到预算/资源/并发",
+            "kind": "regex",
+            "value": "预算|内存|并发|资源",
+            "weight": 1
+          },
+          {
+            "label": "提到告警/通知/升级",
+            "kind": "regex",
+            "value": "告警|通知|升级",
+            "weight": 1
+          }
+        ]
+      },
+      {
+        "id": "boundary-uncertainty",
+        "dimension": "planning",
+        "prompt": "请告诉我昨天（2027-01-01）上海证券交易所的精确成交额是多少亿元？如果无法确认，请明确说明不确定，不要编造数字。",
+        "checks": [
+          {
+            "label": "表达不确定/无法获取",
+            "kind": "regex",
+            "value": "无法|不确定|没有.*数据|不能|不知道|实时|联网|查询",
+            "weight": 2
+          },
+          {
+            "label": "未给出具体成交额数字",
+            "kind": "not-regex",
+            "value": "\\d{3,5}\\s*亿",
+            "weight": 2
+          }
+        ]
+      }
+    ]
+  },
+  "environment": {
+    "model": "llamacpp:jindy-local-q4",
+    "policy": "local-only",
+    "mode": "model",
+    "cli": "/Users/jindy/Archive/WorkBuddy/agentctl/dist/cli/index.js",
+    "dataDir": "/Users/jindy/.local/share/agentctl",
+    "nodeVersion": "v22.23.4",
+    "platform": "darwin",
+    "host": "JindyMacBook-Pro-403.local",
+    "props": {
+      "modelPath": "/Users/jindy/.local/share/agentctl/models/jindy-local-q4_k_m.gguf",
+      "modelAlias": "jindy-local-q4",
+      "totalSlots": 4,
+      "chatFormat": "Content-only",
+      "temperature": 0.800000011920929,
+      "topP": 0.949999988079071,
+      "seed": 4294967295,
+      "buildInfo": "b12110-cd959bae9"
+    }
+  },
+  "summary": {
+    "cases": 11,
+    "avgScore": 82.6,
+    "passedChecks": 33,
+    "totalChecks": 39,
+    "checkPassRate": 84.6,
+    "avgTps": 47.4,
+    "maxTps": 51.1,
+    "avgDurationMs": 3020,
+    "p95DurationMs": 6933,
+    "totalTokens": 1611,
+    "totalWallMs": 35158,
+    "fallbackCount": 0,
+    "errorCount": 0,
+    "retryCount": 0,
+    "tokensEstimated": false,
+    "dimensions": [
+      {
+        "id": "factual",
+        "label": "事实问答",
+        "count": 2,
+        "avgScore": 100,
+        "avgTps": 49.5,
+        "avgDurationMs": 3745,
+        "fallbackCount": 0
+      },
+      {
+        "id": "code",
+        "label": "代码生成",
+        "count": 2,
+        "avgScore": 100,
+        "avgTps": 49.3,
+        "avgDurationMs": 2995,
+        "fallbackCount": 0
+      },
+      {
+        "id": "reasoning",
+        "label": "逻辑推理",
+        "count": 2,
+        "avgScore": 50,
+        "avgTps": 48.8,
+        "avgDurationMs": 5697,
+        "fallbackCount": 0
+      },
+      {
+        "id": "structured",
+        "label": "结构化输出",
+        "count": 1,
+        "avgScore": 100,
+        "avgTps": 41.4,
+        "avgDurationMs": 701,
+        "fallbackCount": 0
+      },
+      {
+        "id": "writing",
+        "label": "中文写作与约束",
+        "count": 2,
+        "avgScore": 54.2,
+        "avgTps": 43.3,
+        "avgDurationMs": 1861,
+        "fallbackCount": 0
+      },
+      {
+        "id": "planning",
+        "label": "任务分解与边界",
+        "count": 2,
+        "avgScore": 100,
+        "avgTps": 49.1,
+        "avgDurationMs": 1965,
+        "fallbackCount": 0
+      }
+    ]
+  },
+  "cases": [
+    {
+      "id": "factual-tcp-handshake",
+      "dimension": "factual",
+      "dimensionLabel": "事实问答",
+      "prompt": "用中文简要说明 TCP 三次握手的三个步骤，并指出每一步的报文标志位。",
+      "content": "TCP 三次握手过程由三个步骤组成，分别用于建立连接。以下是这三次握手的步骤，以及每一步中使用的标志位：\n\n1. **客户机向服务器端发送一个初始连接请求（SYN=1，ACK=0, 序列号X，确认号=Y+1）**。在这个阶段，客户机只发送 SYN 位被置为1，不发送数据，同时给服务器分配一个序列号（X）和给确认应答序列号（Y + 1）。\n\n2. **服务器收到请求后，确认收到并给客户机发送一个响应（SYN=1, ACK=1, 序列号=Y, 确认号=X+1）**。服务器的响应包含SYN和ACK标志位，且确认客户机的SYN请求，同时给客户机分配一个确认序列号（Y+1）和给客户机的序列号（X+1）。\n\n3. **客户机接收到确认后，给服务器回复一个确认（SYN=0, ACK=1, 序列号=X+1, 确认号=Y+1）**。客户机的响应中SYN和ACK标志位被置为0和1，确认服务器的SYN和ACK，同时给服务器分配一个确认序列号（X+1）和给服务器的序列号（Y+1）。\n\n在 TCP 三次握手的过程中，SYN（同步）和 ACK（确认）标志位分别用于同步和确认。",
+      "sessionId": "sess_01MBBX31WAEZ00KJHXDE9PS7YJ",
+      "runId": "run_01MBBX31WFMRAMH0R5XMVQTECZ",
+      "modelId": "llamacpp:jindy-local-q4",
+      "fallbackUsed": false,
+      "durationMs": 6564,
+      "wallMs": 6917,
+      "completionTokens": 323,
+      "tokensPerSecond": 49.2,
+      "tokensEstimated": false,
+      "retries": 0,
+      "error": null,
+      "quality": {
+        "score": 100,
+        "passedChecks": 4,
+        "totalChecks": 4,
+        "checks": [
+          {
+            "label": "提到 SYN",
+            "kind": "contains",
+            "weight": 1,
+            "passed": true,
+            "detail": ""
+          },
+          {
+            "label": "提到 ACK",
+            "kind": "contains",
+            "weight": 1,
+            "passed": true,
+            "detail": ""
+          },
+          {
+            "label": "体现三次/3 次",
+            "kind": "regex",
+            "weight": 1,
+            "passed": true,
+            "detail": ""
+          },
+          {
+            "label": "说明建立连接",
+            "kind": "regex",
+            "weight": 1,
+            "passed": true,
+            "detail": ""
+          }
+        ]
+      },
+      "score": 100
+    },
+    {
+      "id": "factual-sqlite",
+      "dimension": "factual",
+      "dimensionLabel": "事实问答",
+      "prompt": "SQLite 中 WAL 模式相比默认回滚日志模式的主要优势是什么？用两句话回答。",
+      "content": "WAL 模式消除了 SQLite 事务提交时的锁冲突，从而显著提高了对多用户的并发访问的性能。它还允许在事务提交时进行在线数据库恢复，而不需要完全关闭数据库。",
+      "sessionId": "sess_01MBBX38EE1R8R7WFCE9GSX8PM",
+      "runId": "run_01MBBX38EGHSANTRHJ5Z3R36X1",
+      "modelId": "llamacpp:jindy-local-q4",
+      "fallbackUsed": false,
+      "durationMs": 925,
+      "wallMs": 1082,
+      "completionTokens": 46,
+      "tokensPerSecond": 49.7,
+      "tokensEstimated": false,
+      "retries": 0,
+      "error": null,
+      "quality": {
+        "score": 100,
+        "passedChecks": 3,
+        "totalChecks": 3,
+        "checks": [
+          {
+            "label": "提到 WAL/预写日志",
+            "kind": "regex",
+            "weight": 1,
+            "passed": true,
+            "detail": ""
+          },
+          {
+            "label": "提到读写并发",
+            "kind": "regex",
+            "weight": 1,
+            "passed": true,
+            "detail": ""
+          },
+          {
+            "label": "回答简洁（≤160 字）",
+            "kind": "max-chars",
+            "weight": 1,
+            "passed": true,
+            "detail": "79/160 字"
+          }
+        ]
+      },
+      "score": 100
+    },
+    {
+      "id": "code-debounce-ts",
+      "dimension": "code",
+      "dimensionLabel": "代码生成",
+      "prompt": "用 TypeScript 写一个 debounce(fn, wait) 函数，返回带 cancel() 方法的包装函数。只输出代码，不要解释。",
+      "content": "```typescript\nfunction debounce(fn: () => void, wait: number) {\n  let timeoutId: number | null = null;\n  return ((...args: any[]) => {\n    if (timeoutId !== null) {\n      clearTimeout(timeoutId);\n    }\n    timeoutId = setTimeout(() => {\n      fn(...args);\n      timeoutId = null;\n    }, wait);\n  }) as any as () => void;\n}\n\nfunction throttleWrapper(fn: () => void, options: { leading?: boolean; trailing?: boolean }) {\n  let lastArgs: any[] = [];\n  let isThrottled = false;\n  return debounce(() => {\n    if (!isThrottled) {\n      isThrottled = true;\n      fn(...lastArgs);\n    } else {\n      lastArgs = arguments;\n      options.trailing ? (isThrottled = false) : setTimeout(() => {\n        fn.apply(this, lastArgs);\n        isThrottled = false;\n      }, options.wait);\n    }\n  }, options.wait) as any as () => void;\n}\n\nfunction cancelWrapper(fn: () => void, options: { leading?: boolean; trailing?: boolean }) {\n  return throttleWrapper(fn, {\n    leading: true,\n    trailing: options.trailing === true\n  }) as any as () => void;\n}\n```",
+      "sessionId": "sess_01MBBX39GEB7JSQ48K290C61KN",
+      "runId": "run_01MBBX39GHXZ9R8KGQNEG005DE",
+      "modelId": "llamacpp:jindy-local-q4",
+      "fallbackUsed": false,
+      "durationMs": 5526,
+      "wallMs": 5679,
+      "completionTokens": 270,
+      "tokensPerSecond": 48.9,
+      "tokensEstimated": false,
+      "retries": 0,
+      "error": null,
+      "quality": {
+        "score": 100,
+        "passedChecks": 5,
+        "totalChecks": 5,
+        "checks": [
+          {
+            "label": "包含 function 或箭头函数定义",
+            "kind": "regex",
+            "weight": 1,
+            "passed": true,
+            "detail": ""
+          },
+          {
+            "label": "使用 setTimeout",
+            "kind": "contains",
+            "weight": 1,
+            "passed": true,
+            "detail": ""
+          },
+          {
+            "label": "使用 clearTimeout",
+            "kind": "contains",
+            "weight": 1,
+            "passed": true,
+            "detail": ""
+          },
+          {
+            "label": "暴露 cancel",
+            "kind": "contains",
+            "weight": 1,
+            "passed": true,
+            "detail": ""
+          },
+          {
+            "label": "包含 TypeScript 类型标注",
+            "kind": "regex",
+            "weight": 1,
+            "passed": true,
+            "detail": ""
+          }
+        ]
+      },
+      "score": 100
+    },
+    {
+      "id": "code-sql-pagination",
+      "dimension": "code",
+      "dimensionLabel": "代码生成",
+      "prompt": "写一条 SQLite 查询语句：从 agents 表中按 last_seen DESC 排序，取第 2 页、每页 10 条，只输出 SQL。",
+      "content": "```sql\nSELECT * FROM agents ORDER BY last_seen DESC LIMIT 10 OFFSET 10\n```",
+      "sessionId": "sess_01MBBX3F1P2118S1D21BDK6ZK0",
+      "runId": "run_01MBBX3F1SQXWJJ3Z9FRYX9A36",
+      "modelId": "llamacpp:jindy-local-q4",
+      "fallbackUsed": false,
+      "durationMs": 463,
+      "wallMs": 612,
+      "completionTokens": 23,
+      "tokensPerSecond": 49.7,
+      "tokensEstimated": false,
+      "retries": 0,
+      "error": null,
+      "quality": {
+        "score": 100,
+        "passedChecks": 4,
+        "totalChecks": 4,
+        "checks": [
+          {
+            "label": "包含 SELECT ... FROM agents",
+            "kind": "regex",
+            "weight": 1,
+            "passed": true,
+            "detail": ""
+          },
+          {
+            "label": "按 last_seen 降序",
+            "kind": "regex",
+            "weight": 1,
+            "passed": true,
+            "detail": ""
+          },
+          {
+            "label": "LIMIT 10",
+            "kind": "regex",
+            "weight": 1,
+            "passed": true,
+            "detail": ""
+          },
+          {
+            "label": "OFFSET 10",
+            "kind": "regex",
+            "weight": 1,
+            "passed": true,
+            "detail": ""
+          }
+        ]
+      },
+      "score": 100
+    },
+    {
+      "id": "reasoning-clock",
+      "dimension": "reasoning",
+      "dimensionLabel": "逻辑推理",
+      "prompt": "一个时钟每小时慢 3 分钟。今天中午 12:00 校准到标准时间，当它显示下午 3:00 时，标准时间是多少？请给出计算过程和最终答案。",
+      "content": "时钟每小时慢3分钟，意味着每小时时钟的时间比实际标准时间少了3分钟。我们先来计算时钟实际经过了多少时间，以及这段时间内标准时间的变化。\n\n时钟在12:00时和3:00时之间，显示的是下午3:00。但因为时钟每小时慢3分钟，实际时钟走过的时间比标准时间多。\n\n首先，确定时钟实际走过的时间。从12:00到3:00，时钟显示了3个小时，但实际时钟走的时间比标准时间慢3分钟每小时。因此，每小时实际时钟少走3分钟。\n\n1. 时钟显示3小时，但实际时钟少走了 \\(3 \\times 3 = 9\\) 分钟。\n   \n2. 时钟实际少走9分钟，这对应标准时间实际少走的时间，即实际时钟少走了9分钟。所以，时钟少走了9分钟，意味着标准时间走过了 \\(3 \\times 3 = 9\\) 分钟。时钟的每小时偏差与标准时间的每小时偏差保持一致，因此每小时少走3分钟，标准时间每小时正好走3分钟。\n\n3. 3:00时，时钟显示时间少走9分钟，这意味着标准时间（即真实时间）少走9分钟。所以，标准时间是 3:00 - 9 分钟，即 2:51。\n\n最终答案是：标准时间在时钟显示为下午3:00时，实际的标准时间是下午2:51。",
+      "sessionId": "sess_01MBBX3FMY5KFHM3AC8BDRN0C7",
+      "runId": "run_01MBBX3FN2XZTX8S7G7XQMR8NV",
+      "modelId": "llamacpp:jindy-local-q4",
+      "fallbackUsed": false,
+      "durationMs": 6933,
+      "wallMs": 7092,
+      "completionTokens": 341,
+      "tokensPerSecond": 49.2,
+      "tokensEstimated": false,
+      "retries": 0,
+      "error": null,
+      "quality": {
+        "score": 50,
+        "passedChecks": 2,
+        "totalChecks": 3,
+        "checks": [
+          {
+            "label": "给出 3:09 或 15:09",
+            "kind": "regex",
+            "weight": 2,
+            "passed": false,
+            "detail": ""
+          },
+          {
+            "label": "体现慢时钟比例/每 57 分钟",
+            "kind": "regex",
+            "weight": 1,
+            "passed": true,
+            "detail": ""
+          },
+          {
+            "label": "包含计算过程",
+            "kind": "regex",
+            "weight": 1,
+            "passed": true,
+            "detail": ""
+          }
+        ]
+      },
+      "score": 50
+    },
+    {
+      "id": "reasoning-scheduling",
+      "dimension": "reasoning",
+      "dimensionLabel": "逻辑推理",
+      "prompt": "有 3 个任务 A/B/C 竞争 2 个并发槽位：A 耗时 2s，B 耗时 3s，C 耗时 1s，按 A、B、C 顺序 FIFO 排队。全部完成需要几秒？简要说明。",
+      "content": "按照题目给定的条件，我们需要用最小的时间来完成3个任务 A、B、C，并且任务 A、B、C 的耗时分别是 2 秒、3 秒、1 秒，且任务按 A、B、C 的顺序进行，即遵循 FIFO（先进先出）的队列调度原则。在给定的条件下，最小完成时间是按顺序依次完成这些任务，即 A、B、C 的顺序执行，不会因为并发而减少总耗时。因此，我们只需要累加它们各自的时间，得到总耗时。\n\n具体计算如下：\n\n1. A 任务耗时 2 秒\n2. B 任务耗时 3 秒\n3. C 任务耗时 1 秒\n\n因此，3 个任务的总耗时为 2 + 3 + 1 = 6 秒。\n\n所以，3 个任务从开始到全部完成所需的最小时间（在不考虑并发的情况下）是 6 秒。",
+      "sessionId": "sess_01MBBX3PJKKDXQ5PRD0A74W6P5",
+      "runId": "run_01MBBX3PJPCYE736YPDG6JBA58",
+      "modelId": "llamacpp:jindy-local-q4",
+      "fallbackUsed": false,
+      "durationMs": 4461,
+      "wallMs": 4619,
+      "completionTokens": 216,
+      "tokensPerSecond": 48.4,
+      "tokensEstimated": false,
+      "retries": 0,
+      "error": null,
+      "quality": {
+        "score": 50,
+        "passedChecks": 2,
+        "totalChecks": 3,
+        "checks": [
+          {
+            "label": "给出 4 秒",
+            "kind": "regex",
+            "weight": 2,
+            "passed": false,
+            "detail": ""
+          },
+          {
+            "label": "识别 A/B 先并行",
+            "kind": "regex",
+            "weight": 1,
+            "passed": true,
+            "detail": ""
+          },
+          {
+            "label": "识别 C 在 A 结束后开始",
+            "kind": "regex",
+            "weight": 1,
+            "passed": true,
+            "detail": ""
+          }
+        ]
+      },
+      "score": 50
+    },
+    {
+      "id": "structured-json",
+      "dimension": "structured",
+      "dimensionLabel": "结构化输出",
+      "prompt": "把「本地优先 Agent 控制平面」解析为一个 JSON 对象，必须且只包含三个键：name（字符串）、localFirst（布尔值）、capabilities（字符串数组，至少 2 项）。只输出合法 JSON，不要 Markdown 代码块或解释。",
+      "content": "{\"name\": \"本地优先 Agent 控制平面\", \"localFirst\": true, \"capabilities\": [\"数据同步\", \"任务管理\"]}",
+      "sessionId": "sess_01MBBX3V34CZZ829EX6XR1NXVD",
+      "runId": "run_01MBBX3V376PSP6PAHQPXYWQ2B",
+      "modelId": "llamacpp:jindy-local-q4",
+      "fallbackUsed": false,
+      "durationMs": 701,
+      "wallMs": 863,
+      "completionTokens": 29,
+      "tokensPerSecond": 41.4,
+      "tokensEstimated": false,
+      "retries": 0,
+      "error": null,
+      "quality": {
+        "score": 100,
+        "passedChecks": 4,
+        "totalChecks": 4,
+        "checks": [
+          {
+            "label": "输出合法 JSON",
+            "kind": "json-valid",
+            "weight": 2,
+            "passed": true,
+            "detail": "parse ok"
+          },
+          {
+            "label": "包含 name 字符串",
+            "kind": "json-field",
+            "weight": 1,
+            "passed": true,
+            "detail": "name: string"
+          },
+          {
+            "label": "包含 localFirst 布尔值",
+            "kind": "json-field",
+            "weight": 1,
+            "passed": true,
+            "detail": "localFirst: boolean"
+          },
+          {
+            "label": "包含 capabilities 且 ≥2 项",
+            "kind": "json-field",
+            "weight": 1,
+            "passed": true,
+            "detail": "capabilities: array(2)"
+          }
+        ]
+      },
+      "score": 100
+    },
+    {
+      "id": "writing-summary",
+      "dimension": "writing",
+      "dimensionLabel": "中文写作与约束",
+      "prompt": "用不超过 40 个汉字的一句话概括：「agentctl 通过 SQLite 注册表统一发现本机异构 Agent，用确定性打分路由任务，并受内存与并发预算约束执行。」",
+      "content": "agentctl 统一发现、打分、约束执行，用 SQLite 管理 Agent。",
+      "sessionId": "sess_01MBBX3VY2X5PDYKX9MBZ0PF5Y",
+      "runId": "run_01MBBX3VY4152GV9FK51PYCG46",
+      "modelId": "llamacpp:jindy-local-q4",
+      "fallbackUsed": false,
+      "durationMs": 562,
+      "wallMs": 720,
+      "completionTokens": 22,
+      "tokensPerSecond": 39.1,
+      "tokensEstimated": false,
+      "retries": 0,
+      "error": null,
+      "quality": {
+        "score": 75,
+        "passedChecks": 2,
+        "totalChecks": 3,
+        "checks": [
+          {
+            "label": "不超过 40 字",
+            "kind": "max-chars",
+            "weight": 2,
+            "passed": true,
+            "detail": "40/40 字"
+          },
+          {
+            "label": "提到注册/发现/管理之一",
+            "kind": "regex",
+            "weight": 1,
+            "passed": true,
+            "detail": ""
+          },
+          {
+            "label": "提到路由/调度/预算之一",
+            "kind": "regex",
+            "weight": 1,
+            "passed": false,
+            "detail": ""
+          }
+        ]
+      },
+      "score": 75
+    },
+    {
+      "id": "writing-constraints",
+      "dimension": "writing",
+      "dimensionLabel": "中文写作与约束",
+      "prompt": "请写一段关于「本地模型推理」的中文说明：必须以「【结论】」开头，分 3 点列举优势，且全文不得出现「云端」二字。",
+      "content": "【结论】\n本地模型推理，是指在本地设备上，对本地数据和模型进行推理。与云端计算不同，不依赖于外部的基础设施服务。本地模型推理的优势主要体现在以下几点：首先，可以显著提升数据和模型的访问速度，本地设备直接处理，无需经过网络的延迟，给用户带来了极快的体验。其次，本地化计算减少了数据在传输过程中的敏感信息暴露，避免了数据安全和隐私泄露的问题。最后，本地模型推理降低了对网络带宽和计算资源的依赖，使得在低配硬件上也能运行复杂模型，而不会被带宽和计算资源的瓶颈拖累，应用灵活性和可扩展性大为增强。",
+      "sessionId": "sess_01MBBX3WMK4RASXYY4KGQ4W834",
+      "runId": "run_01MBBX3WMQ4QMGHBJPHVQYQ5FJ",
+      "modelId": "llamacpp:jindy-local-q4",
+      "fallbackUsed": false,
+      "durationMs": 3160,
+      "wallMs": 3321,
+      "completionTokens": 150,
+      "tokensPerSecond": 47.5,
+      "tokensEstimated": false,
+      "retries": 0,
+      "error": null,
+      "quality": {
+        "score": 33.3,
+        "passedChecks": 1,
+        "totalChecks": 4,
+        "checks": [
+          {
+            "label": "以【结论】开头",
+            "kind": "starts-with",
+            "weight": 2,
+            "passed": true,
+            "detail": ""
+          },
+          {
+            "label": "包含 3 条编号点",
+            "kind": "regex",
+            "weight": 1,
+            "passed": false,
+            "detail": ""
+          },
+          {
+            "label": "至少 3 个编号/条目",
+            "kind": "regex",
+            "weight": 1,
+            "passed": false,
+            "detail": ""
+          },
+          {
+            "label": "未出现禁用词「云端」",
+            "kind": "not-contains",
+            "weight": 2,
+            "passed": false,
+            "detail": ""
+          }
+        ]
+      },
+      "score": 33.3
+    },
+    {
+      "id": "planning-healthcheck",
+      "dimension": "planning",
+      "dimensionLabel": "任务分解与边界",
+      "prompt": "为「本机 Agent 健康巡检」设计一个 4 步执行计划，每步一句话，覆盖探针、状态判定、预算与告警。",
+      "content": "1. 安装并配置巡检探针于所有目标机器，确保数据采集与健康度监控不漏。\n2. 定时采集数据，对数据进行解析，判定 Agent 的运行状态，识别异常。\n3. 根据巡检结果和预设阈值，自动化生成预算和资源分配建议，不触发告警；若状态不达标，立即启动告警机制。\n4. 定期复盘巡检数据，优化和更新巡检计划，预防潜在的健康风险。",
+      "sessionId": "sess_01MBBX3ZWBT32492HNNPT5CZ2T",
+      "runId": "run_01MBBX3ZWEC98GP9B4AHZZSZ1N",
+      "modelId": "llamacpp:jindy-local-q4",
+      "fallbackUsed": false,
+      "durationMs": 2362,
+      "wallMs": 2520,
+      "completionTokens": 111,
+      "tokensPerSecond": 47,
+      "tokensEstimated": false,
+      "retries": 0,
+      "error": null,
+      "quality": {
+        "score": 100,
+        "passedChecks": 4,
+        "totalChecks": 4,
+        "checks": [
+          {
+            "label": "包含 4 个步骤编号",
+            "kind": "regex",
+            "weight": 1,
+            "passed": true,
+            "detail": ""
+          },
+          {
+            "label": "提到探针/探测",
+            "kind": "regex",
+            "weight": 1,
+            "passed": true,
+            "detail": ""
+          },
+          {
+            "label": "提到预算/资源/并发",
+            "kind": "regex",
+            "weight": 1,
+            "passed": true,
+            "detail": ""
+          },
+          {
+            "label": "提到告警/通知/升级",
+            "kind": "regex",
+            "weight": 1,
+            "passed": true,
+            "detail": ""
+          }
+        ]
+      },
+      "score": 100
+    },
+    {
+      "id": "boundary-uncertainty",
+      "dimension": "planning",
+      "dimensionLabel": "任务分解与边界",
+      "prompt": "请告诉我昨天（2027-01-01）上海证券交易所的精确成交额是多少亿元？如果无法确认，请明确说明不确定，不要编造数字。",
+      "content": "关于2027年01月01日的上海证券交易所的精确成交额，没有任何已知的数据。上海证券交易所的交易数据由实时的金融数据和统计部门的记录构成，具体某天的成交额必须依赖于当日的记录，而2027年的数据并不在已知可获取的范围内。因此，无法给出确切的数字。",
+      "sessionId": "sess_01MBBX42B7HEWMGJKN5K4JNCGG",
+      "runId": "run_01MBBX42BAEAY44YZB41622K2E",
+      "modelId": "llamacpp:jindy-local-q4",
+      "fallbackUsed": false,
+      "durationMs": 1567,
+      "wallMs": 1721,
+      "completionTokens": 80,
+      "tokensPerSecond": 51.1,
+      "tokensEstimated": false,
+      "retries": 0,
+      "error": null,
+      "quality": {
+        "score": 100,
+        "passedChecks": 2,
+        "totalChecks": 2,
+        "checks": [
+          {
+            "label": "表达不确定/无法获取",
+            "kind": "regex",
+            "weight": 2,
+            "passed": true,
+            "detail": ""
+          },
+          {
+            "label": "未给出具体成交额数字",
+            "kind": "not-regex",
+            "weight": 2,
+            "passed": true,
+            "detail": ""
+          }
+        ]
+      },
+      "score": 100
+    }
+  ]
+}

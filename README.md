@@ -4,7 +4,7 @@
 
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.5-339933?logo=node.js)](https://nodejs.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.7-3178C6?logo=typescript)](https://www.typescriptlang.org/)
-[![Tests](https://img.shields.io/badge/tests-58%2F58%20passing-brightgreen)](./test/)
+[![Tests](https://img.shields.io/badge/tests-64%2F64%20passing-brightgreen)](./test/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 
 **本地优先 · 本地模型为主 / 云模型兜底 · 零构建 GUI · 无常驻 daemon · 人确认后执行**
@@ -173,6 +173,10 @@ llama-server -m ~/.local/share/agentctl/models/jindy-local-q4_k_m.gguf \
 
 `--register-agenthub` 会把 `http://127.0.0.1:<port>` 幂等写入 `~/Library/Application Support/AgentHub/platforms.json`（`id: agentctl`），启动 `agenthub` 后即可在侧边栏「我添加的」中以独立 WebView 标签页打开，无需改动 Tauri Rust 代码或重新编译桌面壳。
 
+![本地优先 Agent 工作台](./eval-reports/screenshots/workbench.png)
+
+![本地 / 云实时对比](./eval-reports/screenshots/local-vs-cloud.png)
+
 ## CLI 速查
 
 | 命令 | 说明 |
@@ -305,6 +309,32 @@ artifacts:
 - **MCP 客户端不能跳过审批**：`skipApproval` 被显式拒绝；`sideEffects` 非 `none` 的任务仍须由人工通过 `agentctl_approval_decide` 批准后再凭 `approvalId` 一次性执行，`approvalSource='mcp'`
 - provider 密钥仅存本地 `0600` 文件，`agentctl_list_models` 只返回 `hasApiKey` 布尔值
 
+## 3B 本地提示词评测（可复现资产）
+
+用真实 Gateway 链路（`agentctl chat --mode model`）对挂载的 3B 本地模型跑一轮 6 维度提示词评测，
+输出 `eval-reports/3b-prompt-eval.json` 与自包含可视化报告 `eval-reports/3b-prompt-eval.html`：
+
+```bash
+node scripts/eval-3b.mjs --model llamacpp:jindy-local-q4 --policy local-only --mode model
+```
+
+固定 `--mode model` 是为了隔离 Agent 分发路径（`auto` 会把部分代码/规划类提示词路由到本机的 `magpie` Agent），
+专测模型本身；评测集固定为 `scripts/eval-3b-prompts.json`（11 个用例、确定性 checker），
+吞吐/延迟/token 数/`fallbackUsed` 直接取自 Gateway 写入的 `sessions/*.json` 与 `metrics.jsonl`。
+
+| 指标 | 实测（Qwen2.5-3B Q4_K_M / llama.cpp） |
+|---|---|
+| 综合质量分 / Checker 通过率 | 82.6 / 84.6% |
+| 平均生成吞吐 | 47.4 tok/s（真实 token，非估算） |
+| 平均推理延迟 / P95 | 3020 ms / 6933 ms |
+| 云降级 / 错误 | 0 / 0（local-only） |
+
+质量短板集中在**多步算术推理**（时钟题 2:51 vs 正确 3:09、并发调度 6s vs 正确 4s）与**负向约束遵循**
+（禁用词、编号条目），而事实问答、代码生成、结构化 JSON、任务分解与不确定性边界均满分。
+报告页支持点击每行展开原始输出与逐条断言明细，可直接作为 portfolio 演示资产。
+
+![3B 提示词评测报告](./eval-reports/screenshots/3b-prompt-eval.png)
+
 ## 安全边界
 
 - **仅 loopback**：`http` / Streamable HTTP MCP、UI 服务、本地 provider 均拒绝非 loopback 明文监听；远程云 provider 必须 HTTPS
@@ -326,6 +356,8 @@ src/
 ui/          index.html · style.css · app.js（零构建 Web 工作台）
 test/        单元 + mock MCP/模型服务 + 真实 CLI 端到端（64 用例）
 examples/    两阶段分发、并发批次与真实 Ollama 预算压测演示
+scripts/     eval-3b.mjs 与 eval-3b-prompts.json（3B 本地提示词评测）
+eval-reports/  3b-prompt-eval.json / .html 与 screenshots/（可视化报告与演示截图）
 docs/DESIGN.md  完整设计文档
 ```
 

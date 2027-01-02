@@ -542,3 +542,23 @@ GUI 主界面改为三栏工作台：左侧会话/Agent/模型库/监控入口�
 - MCP Server 的 stdio 传输只在 stdout 输出 JSON-RPC（日志走 stderr）；HTTP 传输强制 loopback 监听、校验 `Host` 头、256KB 请求体上限与 `Mcp-Session-Id`；provider 密钥永不进入工具响应
 
 **验证**：64/64 测试通过（新增 `test/governance.test.ts` 4 用例、`test/mcp-server.test.ts` 2 用例，含真实 stdio 子进程握手、审批边界、HTTP Host 校验与密钥隔离）。
+
+---
+
+## 19. 3B 本地提示词评测资产（2027-01-03）
+
+为验证本地 3B 模型（Qwen2.5-3B Q4_K_M / llama.cpp）在真实 Gateway 链路上的能力边界，
+新增可复现评测工具与可视化报告，并把截图纳入 portfolio 演示：
+
+| 文件 | 职责 |
+|---|---|
+| `scripts/eval-3b-prompts.json` | 6 维度 / 11 用例固定提示词集，附确定性 checker（contains / regex / json-valid / json-field / max-chars 等） |
+| `scripts/eval-3b.mjs` | 经 `agentctl chat --mode model --policy local-only` 真实派发，读取 `sessions/*.json` 吞吐/延迟/token 与 `fallbackUsed`，输出 JSON + 自包含 HTML 报告 |
+| `eval-reports/3b-prompt-eval.{json,html}` | 实测报告：综合质量分 82.6、Checker 通过率 84.6%、平均 47.4 tok/s、平均 3020 ms、0 降级 / 0 错误 |
+| `eval-reports/screenshots/*.png` | 评测报告页、工作台主界面、本地/云对比面板三张 portfolio 截图 |
+
+设计约束：
+- 固定 `--mode model` 隔离 Agent 分发路径（`auto` 会把部分代码/规划类提示词路由到本机 `magpie` Agent，那不是模型本身的能力）
+- 固定 `local-only` 策略，确保 0 云端外发；采样参数与模型路径从 llama.cpp `/props` 读取并写入报告以支持复现
+- 瞬态网络错误最多重试 2 次并记录 `retries`；实测 0 重试
+- 低分用例（多步算术推理、负向约束遵循）如实保留，作为 3B 能力边界的面试讲解素材
