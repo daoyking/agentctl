@@ -194,8 +194,9 @@ llama-server -m ~/.local/share/agentctl/models/jindy-local-q4_k_m.gguf \
 | `scheduler [status]` / `scheduler alerts` / `scheduler stress` | 调度压力指标、告警历史与确定性压测 |
 | `tui [id]` / `logs <id> [--tui]` / `history` / `artifacts <id>` | 交互式 TUI 日志与运行产物 |
 | `lsh import <path>` | 只读导入 LSH 探针快照 |
-| `approval list/approve/reject` | 人工审批队列（待审、批准、拒绝、审计落盘） |
+| `approval list/show/approve/reject` | 人工审批队列（待审、批准、拒绝、审计落盘） |
 | `calibrate report/set` | 历史决策可靠性报告与打分权重校准配置 |
+| `mcp serve [--transport stdio\|http]` | 将 agentctl 自身暴露为 MCP Server |
 
 所有命令支持 `--json`。退出码：`0` 成功、`1` 通用错误、`2` 参数/校验错误、`3` 无可用 Agent、`4` 需要 `--yes`、`5` 超时、`6` 取消、`7` 上游非零退出。
 
@@ -274,6 +275,36 @@ artifacts:
 - 仅对未显式指定 `modelId` / `agentId` 的自动路由生效；每条打分原因都会追加 `history calibration +Δ` 以便审计
 - UI 侧对应「审批与校准」视图与 `/api/calibration`；配置落 `<data-dir>/calibration.json`
 
+## 将 agentctl 暴露为 MCP Server
+
+```bash
+# stdio（供 Claude Code / WorkBuddy / 任意 MCP 客户端拉起）
+./dist/cli/index.js mcp serve --transport stdio
+
+# Streamable HTTP（仅 loopback，返回 Mcp-Session-Id）
+./dist/cli/index.js mcp serve --transport http --port 4174
+```
+
+客户端配置示例（stdio）：
+
+```json
+{
+  "mcpServers": {
+    "agentctl": {
+      "command": "/Users/jindy/Archive/WorkBuddy/agentctl/dist/cli/index.js",
+      "args": ["mcp", "serve", "--transport", "stdio"]
+    }
+  }
+}
+```
+
+对外暴露 11 个工具：`agentctl_list_agents`、`agentctl_route`、`agentctl_dispatch`、`agentctl_list_models`、`agentctl_infer`、`agentctl_sessions`、`agentctl_approvals`、`agentctl_approval_decide`、`agentctl_calibration`、`agentctl_metrics`、`agentctl_scheduler`。
+
+安全约束：
+- stdio 模式只在 stdout 写 NDJSON JSON-RPC，日志仅走 stderr；HTTP 模式强制 loopback 监听、校验 `Host` 头、256KB 请求体上限与 `Mcp-Session-Id` 会话
+- **MCP 客户端不能跳过审批**：`skipApproval` 被显式拒绝；`sideEffects` 非 `none` 的任务仍须由人工通过 `agentctl_approval_decide` 批准后再凭 `approvalId` 一次性执行，`approvalSource='mcp'`
+- provider 密钥仅存本地 `0600` 文件，`agentctl_list_models` 只返回 `hasApiKey` 布尔值
+
 ## 安全边界
 
 - **仅 loopback**：`http` / Streamable HTTP MCP、UI 服务、本地 provider 均拒绝非 loopback 明文监听；远程云 provider 必须 HTTPS
@@ -288,12 +319,12 @@ artifacts:
 src/
   core/      types · config · ids · registry · discovery · router · scheduler · alerts · stress · trace
              models · model-router · gateway · metrics（本地优先模型层、统一入口与推理指标）
-             approval · calibration（人工审批队列与历史决策权重校准）
+             approval · calibration · mcp-server（审批队列、权重校准与 MCP Server）
   adapters/  base · stdio · http · mcp
   cli/       index · spec · format · ui（loopback HTTP 工作台服务）
   tui/       app · render · state
 ui/          index.html · style.css · app.js（零构建 Web 工作台）
-test/        单元 + mock MCP/模型服务 + 真实 CLI 端到端（62 用例）
+test/        单元 + mock MCP/模型服务 + 真实 CLI 端到端（64 用例）
 examples/    两阶段分发、并发批次与真实 Ollama 预算压测演示
 docs/DESIGN.md  完整设计文档
 ```
@@ -305,7 +336,7 @@ npm test   # 先 build，再跑 node --test 全量套件
 npm run typecheck
 ```
 
-62/62 用例通过，覆盖 Registry CRUD 与去重、Router 打分与硬淘汰、Scheduler 预算/并发/FIFO 等待/超时/取消、压力分级与告警去重/升级/持久化、确定性压测、stdio/http/mcp 三类 Adapter、模型 provider 持久化与 `0600` 权限、本地优先模型路由与云降级、SSE/JSON 推理、会话持久化与统一 Gateway、GUI API/静态资源/路径穿越/Host 校验/压测回放、CLI 端到端与 TUI、审批队列与历史决策权重校准。
+64/64 用例通过，覆盖 Registry CRUD 与去重、Router 打分与硬淘汰、Scheduler 预算/并发/FIFO 等待/超时/取消、压力分级与告警去重/升级/持久化、确定性压测、stdio/http/mcp 三类 Adapter、模型 provider 持久化与 `0600` 权限、本地优先模型路由与云降级、SSE/JSON 推理、会话持久化与统一 Gateway、GUI API/静态资源/路径穿越/Host 校验/压测回放、CLI 端到端与 TUI、审批队列与历史决策权重校准、agentctl MCP Server（stdio + Streamable HTTP）。
 
 ## 路线图
 
@@ -315,6 +346,6 @@ npm run typecheck
 | P1 | ✅ | MCP Adapter、dispatch 线性编排、并发 batch、交互式 TUI、压力分级与告警、确定性压测 |
 | P2 | ✅ | 本地优先模型层与统一任务 Gateway、Orca 式 Web 工作台与 `agenthub` Tauri WebView 集成、真实 Ollama 预算压测演示 |
 | P2+ | ✅ | 历史决策权重校准、审批流（人工审批队列与审计） |
-| P3 | 📋 | 将 agentctl 自身以 MCP Server 形式对外暴露 |
+| P3 | ✅ | 将 agentctl 自身以 MCP Server 形式对外暴露（11 工具、stdio + loopback HTTP） |
 
 详细设计见 [docs/DESIGN.md](./docs/DESIGN.md)。

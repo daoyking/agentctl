@@ -26,6 +26,7 @@ import {
 import { discoverConfig, discoverLsh, discoverPath, discoverPorts, runDiscovery } from '../core/discovery.js';
 import { Gateway } from '../core/gateway.js';
 import { ulid } from '../core/ids.js';
+import { startMcpHttpServer, startMcpStdioServer } from '../core/mcp-server.js';
 import { decideModel } from '../core/model-router.js';
 import {
   loadModelProviders,
@@ -690,6 +691,45 @@ mcpCmd
       process.exitCode = EXIT.UPSTREAM;
     } finally {
       await client?.close().catch(() => {});
+    }
+  });
+
+mcpCmd
+  .command('serve')
+  .description('Expose agentctl itself as an MCP server (stdio or loopback Streamable HTTP)')
+  .option('--transport <stdio|http>', 'transport', 'stdio')
+  .option('--port <n>', 'HTTP port (loopback only)', Number, 4174)
+  .option('--host <host>', 'HTTP host (loopback only)', '127.0.0.1')
+  .action(async (opts) => {
+    const deps = { gateway, registry, scheduler, dataDir: DATA_DIR };
+    if (opts.transport === 'stdio') {
+      const server = startMcpStdioServer(deps);
+      await new Promise<void>((resolve) => {
+        process.stdin.on('close', () => {
+          server.close();
+          resolve();
+        });
+      });
+      return;
+    }
+    if (opts.transport !== 'http') {
+      console.error(`invalid transport: ${opts.transport} (expected stdio or http)`);
+      process.exitCode = EXIT.USAGE;
+      return;
+    }
+    try {
+      const handle = await startMcpHttpServer(deps, { port: opts.port, host: opts.host });
+      console.log(`agentctl MCP server listening on ${handle.url}`);
+      await new Promise<void>((resolve) => {
+        const stop = () => {
+          void handle.close().then(resolve);
+        };
+        process.once('SIGINT', stop);
+        process.once('SIGTERM', stop);
+      });
+    } catch (err) {
+      console.error(`mcp serve failed: ${(err as Error).message}`);
+      process.exitCode = EXIT.USAGE;
     }
   });
 

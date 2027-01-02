@@ -523,3 +523,22 @@ GUI 主界面改为三栏工作台：左侧会话/Agent/模型库/监控入口�
 安全边界相应扩展：远程云 provider 必须 HTTPS；provider 密钥仅存本地 `0600` 文件且不进入 SQLite、路由决策或 API 响应；模型推理同样经过 Scheduler 虚拟槽，受内存预算与并发上限约束。
 
 **验证**：58/58 测试通过（新增 `test/gateway.test.ts` 覆盖 provider 权限与密钥隔离、四种模型策略、SSE/JSON 推理、会话持久化、模型/Agent 双路径与 UI API）。
+
+---
+
+## 18. v0.3 治理层与 MCP Server（2026-12-31）
+
+在 v0.2 工作台与本地优先模型层之上补齐两项治理能力，并把控制平面自身反向暴露给外部 MCP 客户端：
+
+| 模块 | 职责 | 关键契约 |
+|---|---|---|
+| `src/core/approval.ts` | 持久化人工审批队列（`approvals.jsonl`），风险分级、prompt 摘要哈希、15 分钟 TTL、一次性消费与审计 | `create()`、`decide()`、`consume()`、`expireStale()` |
+| `src/core/calibration.ts` | 基于 `registry.db` 运行成功率/延迟与 `metrics.jsonl` 推理吞吐生成可解释打分修正，Laplace 平滑，默认关闭 | `buildCalibrationReport()`、`calibrateRouteDecision()`、`calibrateModelDecision()` |
+| `src/core/mcp-server.ts` | 将 agentctl 自身暴露为 MCP Server（JSON-RPC 2.0 / NDJSON stdio 与 loopback Streamable HTTP） | `handleMcpRpc()`、`startMcpStdioServer()`、`startMcpHttpServer()`、11 个 `agentctl_*` 工具 |
+
+关键约束：
+- `sideEffects !== 'none'` 的任务在 Gateway 层先入审批队列；`approvalSource` 区分 `cli` / `ui` / `mcp`；MCP 客户端显式禁止 `skipApproval`
+- 权重校准仅作用于未显式锁定 `modelId` / `agentId` 的自动路由，每条打分原因追加 `history calibration +Δ` 以保留可解释性
+- MCP Server 的 stdio 传输只在 stdout 输出 JSON-RPC（日志走 stderr）；HTTP 传输强制 loopback 监听、校验 `Host` 头、256KB 请求体上限与 `Mcp-Session-Id`；provider 密钥永不进入工具响应
+
+**验证**：64/64 测试通过（新增 `test/governance.test.ts` 4 用例、`test/mcp-server.test.ts` 2 用例，含真实 stdio 子进程握手、审批边界、HTTP Host 校验与密钥隔离）。
