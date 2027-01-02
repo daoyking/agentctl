@@ -34,6 +34,8 @@ const state = {
   providers: [],
   sessions: [],
   metrics: null,
+  approvals: [],
+  calibration: null,
   activeSession: null,
   lastDecision: null,
   busy: false,
@@ -64,6 +66,7 @@ function setView(view) {
     agents: ['LOCAL AGENT REGISTRY', '本机 Agent'],
     models: ['LOCAL-FIRST MODEL LAYER', '模型库与云接入'],
     compare: ['LOCAL VS CLOUD TELEMETRY', '本地 / 云实时对比'],
+    governance: ['APPROVAL & CALIBRATION', '审批与决策校准'],
     ops: ['SCHEDULER & OBSERVABILITY', '调度与运维'],
   };
   $('#view-eyebrow').textContent = titles[view][0];
@@ -71,22 +74,27 @@ function setView(view) {
   if (view === 'agents') renderAgents();
   if (view === 'models') renderModels();
   if (view === 'compare') loadMetrics();
+  if (view === 'governance') loadGovernance();
   if (view === 'ops') renderOps();
 }
 
 async function refreshAll() {
-  const [snapshot, models, providers, sessions, metrics] = await Promise.all([
+  const [snapshot, models, providers, sessions, metrics, approvals, calibration] = await Promise.all([
     api('/api/snapshot'),
     api(`/api/models?policy=${encodeURIComponent(state.policy)}`),
     api('/api/providers'),
     api('/api/sessions'),
     api('/api/metrics').catch(() => null),
+    api('/api/approvals').catch(() => []),
+    api('/api/calibration').catch(() => null),
   ]);
   state.snapshot = snapshot;
   state.models = models;
   state.providers = providers;
   state.sessions = sessions;
   if (metrics) state.metrics = metrics;
+  state.approvals = approvals;
+  if (calibration) state.calibration = calibration;
   renderSelectors();
   renderSessions();
   renderContext();
@@ -94,6 +102,7 @@ async function refreshAll() {
   if (state.view === 'agents') renderAgents();
   if (state.view === 'models') renderModels();
   if (state.view === 'compare') renderCompare();
+  if (state.view === 'governance') renderGovernance();
   if (state.view === 'ops') renderOps();
 }
 
@@ -207,6 +216,7 @@ function renderMessages() {
     else if (m.mode === 'model-inference') tags.push(badge('模型直连'));
     if (m.durationMs != null) tags.push(badge(`${m.durationMs}ms`));
     if (m.runId) tags.push(badge(`run ${shortId(m.runId, 12)}`));
+    if (m.approvalId) tags.push(badge(`审批 ${shortId(m.approvalId, 12)}`, 'warn'));
     if (m.error) tags.push(badge('失败', 'crit'));
     return `<div class="msg ${esc(m.role)} ${m.error ? 'error' : ''}">
       <div class="msg-meta">${esc(m.role === 'user' ? '你' : 'agentctl')} · ${esc(fmtTime(m.createdAt))}</div>
@@ -295,6 +305,9 @@ async function send() {
     renderContext();
     await refreshAll();
     renderMessages();
+    if (result.awaitingApproval) {
+      toast(`已创建审批请求 ${result.approval.id}，请在「审批与决策校准」中处理`);
+    }
   } catch (err) {
     state.activeSession.messages.push({
       id: 'pending-err', role: 'assistant', content: `执行失败：${err.message}`,
@@ -351,6 +364,13 @@ function renderContext() {
       ${m.speedupRatio !== null ? `<div class="kv"><span class="k">本地 / 云吞吐比</span><span class="v">${m.speedupRatio}×</span></div>` : ''}
     `;
   }
+
+  const pendingApr = (state.approvals ?? []).filter((a) => a.status === 'pending').length;
+  const cal = state.calibration?.config;
+  $('#ctx-governance').innerHTML = `
+    <div class="kv"><span class="k">待审批请求</span><span class="v" style="color:${pendingApr ? 'var(--warn)' : 'var(--ok)'}">${pendingApr}</span></div>
+    <div class="kv"><span class="k">历史权重校准</span><span class="v" style="color:${cal?.enabled ? 'var(--teal)' : 'var(--muted)'}">${cal?.enabled ? `启用 · ${cal.strength}` : '未启用'}</span></div>
+  `;
 
   const s = state.snapshot?.scheduler;
   if (s) {
@@ -517,6 +537,139 @@ async function runBench(policy) {
     state.compareBusy = false;
     btn.disabled = false;
     btn.textContent = prev;
+  }
+}
+
+/* ---- Approval queue & historical calibration ---- */
+const APR_STATUS = {
+  pending: ['待审批', 'warn'],
+  approved: ['已批准', 'ok'],
+  rejected: ['已拒绝', 'crit'],
+  expired: ['已过期', ''],
+  consumed: ['已执行', 'teal'],
+};
+const RISK_KIND = { low: 'ok', medium: 'warn', high: 'crit' };
+const TREND_TEXT = { improving: '↑ 改善', stable: '→ 稳定', degrading: '↓ 下滑' };
+
+async function loadGovernance() {
+  try {
+    const [approvals, calibration] = await Promise.all([
+      api('/api/approvals'),
+      api('/api/calibration'),
+    ]);
+    state.approvals = approvals;
+    state.calibration = calibration;
+    renderGovernance();
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+function renderGovernance() {
+  const approvals = state.approvals ?? [];
+  const c = state.calibration;
+  const pending = approvals.filter((a) => a.status === 'pending');
+  $('#apr-stats').innerHTML = `
+    <div class="stat"><div class="n" style="color:var(--warn)">${pending.length}</div><div class="l">待审批</div></div>
+    <div class="stat"><div class="n" style="color:var(--ok)">${approvals.filter((a) => a.status === 'approved' || a.status === 'consumed').length}</div><div class="l">已批准 / 已执行</div></div>
+    <div class="stat"><div class="n" style="color:var(--crit)">${approvals.filter((a) => a.status === 'rejected').length}</div><div class="l">已拒绝</div></div>
+    <div class="stat"><div class="n">${approvals.length}</div><div class="l">审批请求总数</div></div>
+  `;
+  $('#apr-table').innerHTML = approvals.length
+    ? approvals.map((a) => {
+        const [label, kind] = APR_STATUS[a.status] || [a.status, ''];
+        const actions = a.status === 'pending'
+          ? `<button class="btn teal tiny" data-apr="${esc(a.id)}" data-act="approve">批准</button>
+             <button class="btn danger tiny" data-apr="${esc(a.id)}" data-act="reject">拒绝</button>
+             <button class="btn ghost tiny" data-apr="${esc(a.id)}" data-act="run">执行</button>`
+          : a.status === 'approved'
+            ? `<button class="btn teal tiny" data-apr="${esc(a.id)}" data-act="run">执行</button>`
+            : '<span class="muted">—</span>';
+        return `<tr>
+          <td class="code">${esc(shortId(a.id, 18))}</td>
+          <td>${badge(label, kind)}</td>
+          <td>${badge(a.risk, RISK_KIND[a.risk] || '')}</td>
+          <td class="code">${esc(a.sideEffects)}</td>
+          <td class="code">${fmtTime(a.createdAt)}<br><span class="muted">${fmtTime(a.expiresAt)}</span></td>
+          <td>${esc(a.promptPreview)}<div class="muted">${esc(a.modelId || '-')} · ${esc(a.executionMode)}</div></td>
+          <td>${actions}</td>
+        </tr>`;
+      }).join('')
+    : '<tr><td colspan="7"><div class="empty small">暂无审批请求；在任务工作台选择副作用级别后发送即可入队</div></td></tr>';
+
+  if (!c) return;
+  const cfg = c.config;
+  $('#cal-enabled').checked = !!cfg.enabled;
+  $('#cal-strength').value = String(cfg.strength);
+  $('#cal-min-samples').value = String(cfg.minSamples);
+  $('#cal-stats').innerHTML = `
+    <div class="stat"><div class="n" style="color:${cfg.enabled ? 'var(--teal)' : 'var(--muted)'}">${cfg.enabled ? 'ON' : 'OFF'}</div><div class="l">校准状态</div></div>
+    <div class="stat"><div class="n">${c.summary.totalRuns}</div><div class="l">历史运行</div></div>
+    <div class="stat"><div class="n">${c.summary.totalSamples}</div><div class="l">推理样本</div></div>
+    <div class="stat"><div class="n">${c.summary.calibratedAgents} / ${c.summary.calibratedModels}</div><div class="l">已校准 Agent / 模型</div></div>
+  `;
+  $('#cal-agents').innerHTML = (c.agents ?? []).length
+    ? c.agents.map((a) => `<tr>
+        <td class="code">${esc(a.agentId)}</td>
+        <td class="code">${a.runs}</td>
+        <td class="code">${Math.round(a.reliability * 100)}%</td>
+        <td class="code">${a.avgDurationMs} ms</td>
+        <td class="code">${a.p90DurationMs} ms</td>
+        <td>${esc(TREND_TEXT[a.trend] || a.trend)}</td>
+        <td class="code" style="color:${a.suggestedDelta > 0 ? 'var(--teal)' : a.suggestedDelta < 0 ? 'var(--crit)' : 'var(--muted)'}">${a.suggestedDelta > 0 ? '+' : ''}${a.suggestedDelta}</td>
+      </tr>`).join('')
+    : '<tr><td colspan="7"><div class="empty small">暂无运行历史</div></td></tr>';
+  $('#cal-models').innerHTML = (c.models ?? []).length
+    ? c.models.map((m) => `<tr>
+        <td class="code">${esc(m.modelId)}</td>
+        <td class="code">${m.samples}</td>
+        <td class="code" style="color:${m.local ? 'var(--teal)' : 'var(--warn)'}">${m.avgTps}</td>
+        <td class="code">${Math.round(m.errorRate * 100)}%</td>
+        <td class="code">${m.avgDurationMs} ms</td>
+        <td class="code" style="color:${m.suggestedDelta > 0 ? 'var(--teal)' : m.suggestedDelta < 0 ? 'var(--crit)' : 'var(--muted)'}">${m.suggestedDelta > 0 ? '+' : ''}${m.suggestedDelta}</td>
+      </tr>`).join('')
+    : '<tr><td colspan="6"><div class="empty small">暂无推理样本</div></td></tr>';
+}
+
+async function approvalAction(id, action) {
+  try {
+    if (action === 'approve' || action === 'reject') {
+      const record = await api(`/api/approvals/${encodeURIComponent(id)}/${action}`, {
+        method: 'POST',
+        body: JSON.stringify({ decidedBy: 'workbench-operator' }),
+      });
+      toast(`${action === 'approve' ? '已批准' : '已拒绝'} ${record.id}`);
+    } else {
+      const approval = (state.approvals ?? []).find((a) => a.id === id);
+      if (!approval) throw new Error('approval not found in local state');
+      const result = await api('/api/chat', {
+        method: 'POST',
+        body: JSON.stringify({ prompt: approval.request.prompt, approvalId: id }),
+      });
+      toast(`已按审批 ${id} 执行：${result.message.modelId || result.message.agentId || '-'}`);
+    }
+    await loadGovernance();
+    await refreshAll();
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+async function saveCalibration() {
+  try {
+    const res = await api('/api/calibration', {
+      method: 'POST',
+      body: JSON.stringify({
+        enabled: $('#cal-enabled').checked,
+        strength: Number($('#cal-strength').value),
+        minSamples: Number($('#cal-min-samples').value),
+      }),
+    });
+    state.calibration = res.report;
+    renderGovernance();
+    toast(`校准已${res.config.enabled ? '启用' : '关闭'}（强度 ${res.config.strength}）`);
+  } catch (err) {
+    toast(err.message, true);
   }
 }
 
@@ -778,9 +931,16 @@ function bindGlobal() {
   });
   $('#provider-form').addEventListener('submit', submitProvider);
   $('#btn-open-compare').addEventListener('click', () => setView('compare'));
+  $('#btn-open-governance').addEventListener('click', () => setView('governance'));
   $('#btn-bench-local').addEventListener('click', () => runBench('local-only'));
   $('#btn-bench-cloud').addEventListener('click', () => runBench('cloud-only'));
   $('#btn-refresh-metrics').addEventListener('click', loadMetrics);
+  $('#btn-refresh-approvals').addEventListener('click', loadGovernance);
+  $('#btn-save-calibration').addEventListener('click', saveCalibration);
+  $('#apr-table').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-apr]');
+    if (btn) approvalAction(btn.dataset.apr, btn.dataset.act);
+  });
   $('#btn-stress').addEventListener('click', runStress);
   $('#btn-clear-alerts').addEventListener('click', async () => {
     try {
@@ -807,6 +967,8 @@ async function init() {
       api('/api/snapshot').then((s) => { state.snapshot = s; renderContext(); renderRailMeta(); }).catch(() => {});
     } else if (state.view === 'compare' && !state.compareBusy) {
       loadMetrics();
+    } else if (state.view === 'governance' && !state.compareBusy) {
+      loadGovernance();
     }
   }, 15_000);
 }

@@ -194,6 +194,8 @@ llama-server -m ~/.local/share/agentctl/models/jindy-local-q4_k_m.gguf \
 | `scheduler [status]` / `scheduler alerts` / `scheduler stress` | 调度压力指标、告警历史与确定性压测 |
 | `tui [id]` / `logs <id> [--tui]` / `history` / `artifacts <id>` | 交互式 TUI 日志与运行产物 |
 | `lsh import <path>` | 只读导入 LSH 探针快照 |
+| `approval list/approve/reject` | 人工审批队列（待审、批准、拒绝、审计落盘） |
+| `calibrate report/set` | 历史决策可靠性报告与打分权重校准配置 |
 
 所有命令支持 `--json`。退出码：`0` 成功、`1` 通用错误、`2` 参数/校验错误、`3` 无可用 Agent、`4` 需要 `--yes`、`5` 超时、`6` 取消、`7` 上游非零退出。
 
@@ -242,6 +244,36 @@ artifacts:
 
 真实本机 Ollama 预算压测演示：`node examples/ollama-budget-demo.mjs --tasks 8 --budget 24576 --concurrency 2`；脚本读取 `ollama` Agent 的真实内存画像，模型存在时自动切真实 `/api/generate` 推理，否则明确标注 `mode=scheduler-only`，报告落 `runs/stress/` 并可在面板回放。
 
+## 审批流与历史决策权重校准
+
+### 人工审批队列（Human-in-the-loop）
+`sideEffects` 非 `none` 的任务不再只靠 `--yes` 一次性确认，而是进入持久化审批队列（`<data-dir>/approvals.jsonl`）：
+
+```bash
+./dist/cli/index.js chat "修改 README 并跑构建" --side-effects writes_files
+./dist/cli/index.js approval list --pending
+./dist/cli/index.js approval approve <approvalId> --by jindy --note "已核对改动范围"
+./dist/cli/index.js approval reject <approvalId> --by jindy
+./dist/cli/index.js chat "修改 README 并跑构建" --approval <approvalId>
+```
+
+- `sideEffects` 取值 `none | read_only | writes_files | external`，风险分级对应 `low / medium / high`；审批请求含 prompt 摘要哈希、来源、过期时间（默认 15 分钟）与审计记录
+- 一个审批请求只能被消费一次；过期自动转 `expired`；`--skip-approval` 可显式跳过（仅脚本/自动化场景）
+- UI 侧对应「审批队列」视图与 `/api/approvals`、`/api/approvals/:id/approve|reject`；消息带 `awaitingApproval` 标记
+
+### 历史决策权重校准
+基于 `registry.db` 的历史运行成功率/延迟与 `metrics.jsonl` 的推理吞吐样本，生成可解释的打分修正，默认关闭，需显式开启：
+
+```bash
+./dist/cli/index.js calibrate report --refresh
+./dist/cli/index.js calibrate set --enable --strength 0.6 --min-samples 3
+./dist/cli/index.js calibrate set --disable
+```
+
+- 可靠性用 Laplace 平滑（`(successes + 1) / (total + 2)`），样本数不足 `minSamples` 不调整
+- 仅对未显式指定 `modelId` / `agentId` 的自动路由生效；每条打分原因都会追加 `history calibration +Δ` 以便审计
+- UI 侧对应「审批与校准」视图与 `/api/calibration`；配置落 `<data-dir>/calibration.json`
+
 ## 安全边界
 
 - **仅 loopback**：`http` / Streamable HTTP MCP、UI 服务、本地 provider 均拒绝非 loopback 明文监听；远程云 provider 必须 HTTPS
@@ -256,11 +288,12 @@ artifacts:
 src/
   core/      types · config · ids · registry · discovery · router · scheduler · alerts · stress · trace
              models · model-router · gateway · metrics（本地优先模型层、统一入口与推理指标）
+             approval · calibration（人工审批队列与历史决策权重校准）
   adapters/  base · stdio · http · mcp
   cli/       index · spec · format · ui（loopback HTTP 工作台服务）
   tui/       app · render · state
 ui/          index.html · style.css · app.js（零构建 Web 工作台）
-test/        单元 + mock MCP/模型服务 + 真实 CLI 端到端（58 用例）
+test/        单元 + mock MCP/模型服务 + 真实 CLI 端到端（62 用例）
 examples/    两阶段分发、并发批次与真实 Ollama 预算压测演示
 docs/DESIGN.md  完整设计文档
 ```
@@ -272,7 +305,7 @@ npm test   # 先 build，再跑 node --test 全量套件
 npm run typecheck
 ```
 
-58/58 用例通过，覆盖 Registry CRUD 与去重、Router 打分与硬淘汰、Scheduler 预算/并发/FIFO 等待/超时/取消、压力分级与告警去重/升级/持久化、确定性压测、stdio/http/mcp 三类 Adapter、模型 provider 持久化与 `0600` 权限、本地优先模型路由与云降级、SSE/JSON 推理、会话持久化与统一 Gateway、GUI API/静态资源/路径穿越/Host 校验/压测回放、CLI 端到端与 TUI。
+62/62 用例通过，覆盖 Registry CRUD 与去重、Router 打分与硬淘汰、Scheduler 预算/并发/FIFO 等待/超时/取消、压力分级与告警去重/升级/持久化、确定性压测、stdio/http/mcp 三类 Adapter、模型 provider 持久化与 `0600` 权限、本地优先模型路由与云降级、SSE/JSON 推理、会话持久化与统一 Gateway、GUI API/静态资源/路径穿越/Host 校验/压测回放、CLI 端到端与 TUI、审批队列与历史决策权重校准。
 
 ## 路线图
 
@@ -281,6 +314,7 @@ npm run typecheck
 | P0 | ✅ | 注册表、发现、Router、Scheduler、stdio/http Adapter、Trace、CLI |
 | P1 | ✅ | MCP Adapter、dispatch 线性编排、并发 batch、交互式 TUI、压力分级与告警、确定性压测 |
 | P2 | ✅ | 本地优先模型层与统一任务 Gateway、Orca 式 Web 工作台与 `agenthub` Tauri WebView 集成、真实 Ollama 预算压测演示 |
-| P2+ | 📋 | 历史决策权重校准、审批流、将 agentctl 自身以 MCP Server 形式对外暴露 |
+| P2+ | ✅ | 历史决策权重校准、审批流（人工审批队列与审计） |
+| P3 | 📋 | 将 agentctl 自身以 MCP Server 形式对外暴露 |
 
 详细设计见 [docs/DESIGN.md](./docs/DESIGN.md)。

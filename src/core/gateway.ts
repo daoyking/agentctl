@@ -1,6 +1,13 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync, chmodSync } from 'node:fs';
 import { join } from 'node:path';
 import { getAdapter } from '../adapters/index.js';
+import { ApprovalStore, type ApprovalRecord, type ApprovalSource } from './approval.js';
+import {
+  buildCalibrationReport,
+  calibrateModelDecision,
+  calibrateRouteDecision,
+  type CalibrationReport,
+} from './calibration.js';
 import { DEFAULT_TIMEOUT_MS } from './config.js';
 import { ulid } from './ids.js';
 import { appendSample, seedSamplesFromSessions } from './metrics.js';
@@ -34,6 +41,11 @@ export interface GatewayRequest {
   maxBudgetMb?: number;
   cwd?: string;
   timeoutMs?: number;
+  /** Execute a previously approved request (consume-once). */
+  approvalId?: string;
+  /** Explicitly bypass the approval queue (e.g. CLI --yes). */
+  skipApproval?: boolean;
+  approvalSource?: ApprovalSource;
 }
 
 export interface ChatMessage {
@@ -51,6 +63,7 @@ export interface ChatMessage {
   tokensPerSecond?: number;
   tokensEstimated?: boolean;
   fallbackUsed?: boolean;
+  approvalId?: string;
   error?: string;
 }
 
@@ -83,6 +96,8 @@ export interface GatewayResult {
   agentDecision: RouteDecision | null;
   executionMode: 'model-inference' | 'agent-dispatch';
   fallbackUsed: boolean;
+  approval?: ApprovalRecord | null;
+  awaitingApproval?: boolean;
 }
 
 export interface GatewayOptions {
@@ -93,6 +108,8 @@ export interface GatewayOptions {
   modelCacheMs?: number;
   probeTimeoutMs?: number;
   providers?: ModelProviderConfig[];
+  approvals?: ApprovalStore;
+  approvalSource?: ApprovalSource;
   runAgent?: (ctx: {
     agent: AgentRecord;
     prompt: string;
@@ -215,17 +232,68 @@ function titleFromPrompt(prompt: string): string {
   return oneLine.length > 42 ? oneLine.slice(0, 42) + '…' : oneLine || '新任务';
 }
 
+
 export class Gateway {
   readonly sessions: SessionStore;
+  readonly approvals: ApprovalStore;
   private catalogCache: ModelCatalog | null = null;
   private catalogAt = 0;
+  private calibrationCache: CalibrationReport | null = null;
+  private calibrationAt = 0;
 
   constructor(private readonly opts: GatewayOptions) {
     this.sessions = new SessionStore(opts.dataDir);
+    this.approvals = opts.approvals ?? new ApprovalStore(opts.dataDir);
     const localProviders = loadModelProviders(opts.dataDir)
       .filter((p) => p.local)
       .map((p) => p.id);
     seedSamplesFromSessions(join(opts.dataDir, 'sessions'), opts.dataDir, localProviders);
+  }
+
+  private openSession(
+    prompt: string,
+    req: GatewayRequest,
+    policy: ModelPolicy,
+    mode: ExecutionMode
+  ): SessionRecord {
+    let session: SessionRecord;
+    if (req.sessionId) {
+      session = this.sessions.get(req.sessionId) ?? {
+        id: req.sessionId,
+        title: titleFromPrompt(prompt),
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        policy,
+        mode,
+        messages: [],
+      };
+    } else {
+      const id = ulid('sess');
+      session = {
+        id,
+        title: titleFromPrompt(prompt),
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        policy,
+        mode,
+        messages: [],
+      };
+    }
+    session.policy = policy;
+    session.mode = mode;
+    if (req.modelId) session.preferredModelId = req.modelId;
+    if (req.agentId) session.preferredAgentId = req.agentId;
+    return session;
+  }
+
+  getCalibrationReport(refresh = false): CalibrationReport {
+    if (!refresh && this.calibrationCache && Date.now() - this.calibrationAt < 60_000) {
+      return this.calibrationCache;
+    }
+    const report = buildCalibrationReport(this.opts.registry, this.opts.dataDir);
+    this.calibrationCache = report;
+    this.calibrationAt = Date.now();
+    return report;
   }
 
   async getModelCatalog(refresh = false): Promise<ModelCatalog> {
@@ -434,46 +502,91 @@ export class Gateway {
     if (!prompt) throw new Error('prompt is required');
     if (prompt.length > MAX_PROMPT_CHARS) throw new Error('prompt too long');
 
+    let consumedApproval: ApprovalRecord | null = null;
+    if (req.approvalId) {
+      consumedApproval = this.approvals.consume(req.approvalId, prompt);
+      req = {
+        ...consumedApproval.request,
+        ...req,
+        prompt,
+        approvalId: undefined,
+        skipApproval: true,
+      };
+    } else if ((req.sideEffects ?? 'none') !== 'none' && !req.skipApproval) {
+      const catalog = await this.getModelCatalog();
+      const preDecision = calibrateModelDecision(
+        decideModel(catalog.models, {
+          policy: req.policy ?? 'local-first',
+          maxMemoryMb: req.maxBudgetMb ?? this.opts.scheduler.budgetMb,
+        }),
+        this.getCalibrationReport()
+      );
+      const agents = this.opts.registry.list().filter((a) => a.enabled && a.health !== 'offline');
+      const mode = req.mode ?? 'auto';
+      const needsAgent = detectAgentIntent(prompt);
+      const execMode: 'model-inference' | 'agent-dispatch' =
+        mode === 'agent' || req.agentId
+          ? 'agent-dispatch'
+          : mode === 'model'
+            ? 'model-inference'
+            : needsAgent && agents.length > 0
+              ? 'agent-dispatch'
+              : preDecision.selected
+                ? 'model-inference'
+                : agents.length > 0
+                  ? 'agent-dispatch'
+                  : 'model-inference';
+      const approval = this.approvals.create({
+        source: req.approvalSource ?? this.opts.approvalSource ?? 'ui',
+        request: { ...req, prompt },
+        executionMode: execMode,
+        modelId: preDecision.selected?.id ?? null,
+        agentId: req.agentId ?? null,
+        policy: req.policy ?? 'local-first',
+      });
+      const session = this.openSession(prompt, req, req.policy ?? 'local-first', req.mode ?? 'auto');
+      const assistant: ChatMessage = {
+        id: ulid('msg'),
+        role: 'assistant',
+        content: `已创建审批请求 ${approval.id}（风险 ${approval.risk}，sideEffects=${approval.sideEffects}）。批准后可凭该 ID 执行，拒绝或过期则不会触发任何副作用。`,
+        createdAt: new Date().toISOString(),
+        approvalId: approval.id,
+        modelId: preDecision.selected?.id,
+        agentId: approval.agentId ?? undefined,
+      };
+      session.messages.push(assistant);
+      session.updatedAt = assistant.createdAt;
+      this.sessions.save(session);
+      return {
+        session,
+        message: assistant,
+        modelDecision: preDecision,
+        agentDecision: null,
+        executionMode: execMode,
+        fallbackUsed: preDecision.fallbackUsed,
+        approval,
+        awaitingApproval: true,
+      };
+    }
+
     const mode: ExecutionMode = req.mode ?? 'auto';
     const policy: ModelPolicy = req.policy ?? 'local-first';
     const sideEffects: SideEffects = req.sideEffects ?? 'none';
     const cwd = req.cwd || process.cwd();
     const catalog = await this.getModelCatalog();
-    const modelDecision = decideModel(catalog.models, {
-      policy,
-      modelId: req.modelId,
-      requiredCapabilities: req.capabilities as never,
-      maxMemoryMb: req.maxBudgetMb ?? this.opts.scheduler.budgetMb,
-    });
+    const calibration = this.getCalibrationReport();
+    const modelDecision = calibrateModelDecision(
+      decideModel(catalog.models, {
+        policy,
+        modelId: req.modelId,
+        requiredCapabilities: req.capabilities as never,
+        maxMemoryMb: req.maxBudgetMb ?? this.opts.scheduler.budgetMb,
+      }),
+      calibration
+    );
     const model = modelDecision.selected;
 
-    let session: SessionRecord;
-    if (req.sessionId) {
-      session = this.sessions.get(req.sessionId) ?? {
-        id: req.sessionId,
-        title: titleFromPrompt(prompt),
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-        policy,
-        mode,
-        messages: [],
-      };
-    } else {
-      const id = ulid('sess');
-      session = {
-        id,
-        title: titleFromPrompt(prompt),
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-        policy,
-        mode,
-        messages: [],
-      };
-    }
-    session.policy = policy;
-    session.mode = mode;
-    if (req.modelId) session.preferredModelId = req.modelId;
-    if (req.agentId) session.preferredAgentId = req.agentId;
+    const session = this.openSession(prompt, req, policy, mode);
 
     const userMessage: ChatMessage = {
       id: ulid('msg'),
@@ -515,7 +628,10 @@ export class Gateway {
           maxBudgetMb: req.maxBudgetMb,
         },
       };
-      agentDecision = routeTask(agents, spec, { load: (id) => this.opts.scheduler.loadRatio(id) });
+      agentDecision = calibrateRouteDecision(
+        routeTask(agents, spec, { load: (id) => this.opts.scheduler.loadRatio(id) }),
+        calibration
+      );
       agent = chosenAgent ?? agents.find((a) => a.id === agentDecision!.selectedAgentId);
       if (!agent) {
         executionMode = 'model-inference';
@@ -581,6 +697,7 @@ export class Gateway {
       tokensPerSecond,
       tokensEstimated,
       fallbackUsed: modelDecision.fallbackUsed,
+      approvalId: consumedApproval?.id,
       error,
     };
     session.messages.push(assistant);
@@ -607,6 +724,15 @@ export class Gateway {
         this.opts.dataDir
       );
     }
-    return { session, message: assistant, modelDecision, agentDecision, executionMode, fallbackUsed: modelDecision.fallbackUsed };
+    return {
+      session,
+      message: assistant,
+      modelDecision,
+      agentDecision,
+      executionMode,
+      fallbackUsed: modelDecision.fallbackUsed,
+      approval: consumedApproval,
+      awaitingApproval: false,
+    };
   }
 }

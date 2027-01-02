@@ -132,6 +132,8 @@ export interface ScoreBreakdown {
   priorityNormalized: number;
   coldStartPenalty: number;
   loadPenalty: number;
+  /** Optional historical reliability adjustment applied by calibration. */
+  calibrationBonus?: number;
   total: number;
 }
 

@@ -17,6 +17,12 @@ import {
   loadAlertsFromJsonl,
   type SchedulerAlert,
 } from '../core/alerts.js';
+import {
+  buildCalibrationReport,
+  calibrateModelDecision,
+  calibrateRouteDecision,
+  saveCalibrationConfig,
+} from '../core/calibration.js';
 import { discoverConfig, discoverLsh, discoverPath, discoverPorts, runDiscovery } from '../core/discovery.js';
 import { Gateway } from '../core/gateway.js';
 import { ulid } from '../core/ids.js';
@@ -160,7 +166,8 @@ interface ExecuteOutcome {
 }
 
 async function executeTask(spec: TaskSpec, overrides: TaskOverrides = {}): Promise<ExecuteOutcome> {
-  const decision = routeTask(registry.list(), spec, { load: scheduler.loadRatio });
+  const rawDecision = routeTask(registry.list(), spec, { load: scheduler.loadRatio });
+  const decision = calibrateRouteDecision(rawDecision, buildCalibrationReport(registry, DATA_DIR));
 
   let agent: AgentRecord | undefined;
   if (overrides.agent) {
@@ -1377,10 +1384,13 @@ modelsCmd
   .option('--route <prompt>', 'preview model decision for a prompt (dry-run)')
   .action(async (opts) => {
     const catalog = await gateway.getModelCatalog(!!opts.refresh);
-    const decision = decideModel(catalog.models, {
-      policy: opts.policy as never,
-      maxMemoryMb: scheduler.budgetMb,
-    });
+    const decision = calibrateModelDecision(
+      decideModel(catalog.models, {
+        policy: opts.policy as never,
+        maxMemoryMb: scheduler.budgetMb,
+      }),
+      gateway.getCalibrationReport()
+    );
     emit(
       { ...catalog, decision, routePreview: opts.route ? { prompt: opts.route, selected: decision.selected?.id ?? null } : undefined },
       jsonMode,
@@ -1478,13 +1488,9 @@ program
   .option('--policy <policy>', 'local-first | local-only | auto | cloud-only', 'local-first')
   .option('--side-effects <level>', 'none | read_only | writes_files | external', 'none')
   .option('--json', 'emit full JSON result')
-  .option('--yes', 'confirm external side effects')
+  .option('--yes', 'confirm side effects without approval queue')
+  .option('--approval <id>', 'execute a previously approved request')
   .action(async (prompt, opts) => {
-    if (opts.sideEffects !== 'none' && !opts.yes) {
-      console.error(`error: sideEffects=${opts.sideEffects}; pass --yes to confirm`);
-      process.exitCode = EXIT.NEED_CONFIRM;
-      return;
-    }
     const result = await gateway.submit({
       prompt,
       ...(opts.session ? { sessionId: opts.session } : {}),
@@ -1493,6 +1499,9 @@ program
       ...(opts.agent ? { agentId: opts.agent } : {}),
       policy: opts.policy,
       sideEffects: opts.sideEffects,
+      ...(opts.approval ? { approvalId: opts.approval } : {}),
+      ...(opts.yes ? { skipApproval: true } : {}),
+      approvalSource: 'cli',
     });
     const verbose = jsonMode || opts.json;
     emit(
@@ -1503,17 +1512,169 @@ program
         agentId: result.message.agentId ?? null,
         runId: result.message.runId ?? null,
         fallbackUsed: result.fallbackUsed,
+        awaitingApproval: !!result.awaitingApproval,
+        approvalId: result.approval?.id ?? null,
         content: result.message.content,
         error: result.message.error ?? null,
       },
       verbose,
       () => {
         console.log(
-          `[${result.executionMode}] model=${result.message.modelId ?? '-'} agent=${result.message.agentId ?? '-'} session=${result.session.id}`
+          `[${result.awaitingApproval ? 'awaiting-approval' : result.executionMode}] model=${result.message.modelId ?? '-'} agent=${result.message.agentId ?? '-'} session=${result.session.id}`
         );
+        if (result.approval) {
+          console.log(`approval=${result.approval.id} risk=${result.approval.risk} expiresAt=${result.approval.expiresAt}`);
+        }
         console.log(result.message.content);
         if (result.message.error) process.exitCode = EXIT.ERROR;
       }
+    );
+  });
+
+const approvalCmd = program.command('approval').description('Human-in-the-loop approval queue for side-effecting requests');
+
+approvalCmd
+  .command('list')
+  .description('List approval requests (default: all, use --pending for pending only)')
+  .option('--pending', 'show pending requests only')
+  .action((opts) => {
+    gateway.approvals.expireStale();
+    const list = gateway.approvals.list(opts.pending ? 'pending' : undefined);
+    emit(list, jsonMode, () => {
+      if (!list.length) return console.log('no approval requests');
+      console.log(
+        table(
+          ['ID', 'STATUS', 'RISK', 'SIDE_EFFECTS', 'CREATED', 'PROMPT'],
+          list.map((a) => [
+            a.id,
+            a.status,
+            a.risk,
+            a.sideEffects,
+            a.createdAt.slice(0, 19),
+            shorten(a.promptPreview, 48),
+          ])
+        )
+      );
+    });
+  });
+
+approvalCmd
+  .command('show <id>')
+  .description('Show one approval request')
+  .action((id) => {
+    const record = gateway.approvals.get(id);
+    if (!record) throw new Error(`approval not found: ${id}`);
+    emit(record, jsonMode, () => {
+      console.log(
+        table(
+          ['FIELD', 'VALUE'],
+          [
+            ['id', record.id],
+            ['status', record.status],
+            ['risk', record.risk],
+            ['sideEffects', record.sideEffects],
+            ['executionMode', record.executionMode],
+            ['modelId', record.modelId ?? '-'],
+            ['agentId', record.agentId ?? '-'],
+            ['expiresAt', record.expiresAt],
+            ['decidedBy', record.decidedBy ?? '-'],
+            ['prompt', record.promptPreview],
+            ['reason', record.reason],
+          ]
+        )
+      );
+    });
+  });
+
+for (const action of ['approve', 'reject'] as const) {
+  approvalCmd
+    .command(action)
+    .description(`${action} a pending approval request`)
+    .argument('<id>', 'approval id')
+    .option('--note <text>', 'operator note')
+    .option('--by <name>', 'operator identity', 'local-operator')
+    .action((id, opts) => {
+      const record = gateway.approvals.decide(id, action === 'approve' ? 'approved' : 'rejected', {
+        decidedBy: opts.by,
+        note: opts.note,
+      });
+      emit(record, jsonMode, () => console.log(`${action}: ${record.id} (${record.status})`));
+    });
+}
+
+const calibrateCmd = program.command('calibrate').description('Inspect and tune historical decision weight calibration');
+
+calibrateCmd
+  .command('report')
+  .description('Build reliability / throughput report from runs and inference samples')
+  .option('--refresh', 'recompute from disk')
+  .action((opts) => {
+    const report = gateway.getCalibrationReport(!!opts.refresh);
+    emit(report, jsonMode, () => {
+      console.log(
+        `config: enabled=${report.config.enabled} strength=${report.config.strength} minSamples=${report.config.minSamples}`
+      );
+      console.log(
+        `runs=${report.summary.totalRuns} samples=${report.summary.totalSamples} calibratedAgents=${report.summary.calibratedAgents} calibratedModels=${report.summary.calibratedModels}`
+      );
+      if (report.agents.length) {
+        console.log(
+          '\nAgents:\n' +
+            table(
+              ['AGENT', 'RUNS', 'SUCCESS', 'RELIABILITY', 'AVG_MS', 'P90_MS', 'TREND', 'DELTA'],
+              report.agents.map((a) => [
+                a.agentId,
+                String(a.runs),
+                String(a.successes),
+                String(a.reliability),
+                String(a.avgDurationMs),
+                String(a.p90DurationMs),
+                a.trend,
+                `${a.suggestedDelta > 0 ? '+' : ''}${a.suggestedDelta}`,
+              ])
+            )
+        );
+      }
+      if (report.models.length) {
+        console.log(
+          '\nModels:\n' +
+            table(
+              ['MODEL', 'SAMPLES', 'AVG_TPS', 'ERROR_RATE', 'AVG_MS', 'DELTA'],
+              report.models.map((m) => [
+                m.modelId,
+                String(m.samples),
+                String(m.avgTps),
+                String(m.errorRate),
+                String(m.avgDurationMs),
+                `${m.suggestedDelta > 0 ? '+' : ''}${m.suggestedDelta}`,
+              ])
+            )
+        );
+      }
+    });
+  });
+
+calibrateCmd
+  .command('set')
+  .description('Enable/disable calibration and tune strength (0..1)')
+  .option('--enable', 'enable historical calibration')
+  .option('--disable', 'disable historical calibration')
+  .option('--strength <n>', 'calibration strength 0..1', parseFloat)
+  .option('--min-samples <n>', 'minimum observations before applying', parseInt)
+  .action((opts) => {
+    const config = saveCalibrationConfig(
+      {
+        ...(opts.enable ? { enabled: true } : {}),
+        ...(opts.disable ? { enabled: false } : {}),
+        ...(Number.isFinite(opts.strength) ? { strength: opts.strength } : {}),
+        ...(Number.isFinite(opts.minSamples) ? { minSamples: opts.minSamples } : {}),
+      },
+      DATA_DIR
+    );
+    emit({ config, report: gateway.getCalibrationReport(true) }, jsonMode, () =>
+      console.log(
+        `calibration: enabled=${config.enabled} strength=${config.strength} minSamples=${config.minSamples}`
+      )
     );
   });
 

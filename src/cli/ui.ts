@@ -5,6 +5,8 @@ import { basename, dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CAPABILITY_VOCAB } from '../core/config.js';
 import { loadAlertsFromJsonl, type SchedulerAlert } from '../core/alerts.js';
+import type { ApprovalStatus } from '../core/approval.js';
+import { buildCalibrationReport, calibrateRouteDecision, saveCalibrationConfig } from '../core/calibration.js';
 import { runDiscovery } from '../core/discovery.js';
 import { Gateway } from '../core/gateway.js';
 import { ulid } from '../core/ids.js';
@@ -385,6 +387,9 @@ export async function startUiServer(opts: UiServerOptions): Promise<UiServerHand
           ...(typeof body.maxBudgetMb === 'number' ? { maxBudgetMb: body.maxBudgetMb } : {}),
           ...(typeof body.cwd === 'string' ? { cwd: body.cwd } : {}),
           ...(typeof body.timeoutMs === 'number' ? { timeoutMs: body.timeoutMs } : {}),
+          ...(typeof body.approvalId === 'string' ? { approvalId: body.approvalId } : {}),
+          ...(typeof body.skipApproval === 'boolean' ? { skipApproval: body.skipApproval } : {}),
+          approvalSource: 'ui',
         });
         sendJson(res, 200, result);
         return;
@@ -430,10 +435,57 @@ export async function startUiServer(opts: UiServerOptions): Promise<UiServerHand
 
       if (pathname === '/api/route' && method === 'POST') {
         const body = await readJsonBody(req);
-        const decision = routeTask(opts.registry.list(), buildRouteSpec(body), {
-          load: (id) => opts.scheduler.loadRatio(id),
-        });
+        const decision = calibrateRouteDecision(
+          routeTask(opts.registry.list(), buildRouteSpec(body), {
+            load: (id) => opts.scheduler.loadRatio(id),
+          }),
+          gateway.getCalibrationReport()
+        );
         sendJson(res, 200, decision);
+        return;
+      }
+
+      // ---- Human-in-the-loop approvals & historical decision calibration ----
+      if (pathname === '/api/approvals' && method === 'GET') {
+        const status = url.searchParams.get('status') as ApprovalStatus | null;
+        const store = gateway.approvals;
+        store.expireStale();
+        sendJson(res, 200, store.list(status || undefined));
+        return;
+      }
+
+      const approvalDecision = pathname.match(/^\/api\/approvals\/([A-Za-z0-9_-]+)\/(approve|reject)$/);
+      if (approvalDecision && method === 'POST') {
+        const [, id, action] = approvalDecision;
+        const body = await readJsonBody(req);
+        try {
+          const record = gateway.approvals.decide(id, action === 'approve' ? 'approved' : 'rejected', {
+            decidedBy: typeof body.decidedBy === 'string' ? body.decidedBy.slice(0, 64) : 'local-operator',
+            note: typeof body.note === 'string' ? body.note.slice(0, 500) : undefined,
+          });
+          sendJson(res, 200, record);
+        } catch (err) {
+          sendJson(res, 404, { error: (err as Error).message });
+        }
+        return;
+      }
+
+      if (pathname === '/api/calibration' && method === 'GET') {
+        sendJson(res, 200, gateway.getCalibrationReport(url.searchParams.get('refresh') === '1'));
+        return;
+      }
+
+      if (pathname === '/api/calibration' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const config = saveCalibrationConfig(
+          {
+            ...(typeof body.enabled === 'boolean' ? { enabled: body.enabled } : {}),
+            ...(typeof body.strength === 'number' ? { strength: body.strength } : {}),
+            ...(typeof body.minSamples === 'number' ? { minSamples: body.minSamples } : {}),
+          },
+          dataDir
+        );
+        sendJson(res, 200, { config, report: gateway.getCalibrationReport(true) });
         return;
       }
 

@@ -37,6 +37,7 @@
         <button class="nav-item" data-view="agents"><span class="nav-ico">⬡</span> 本机 Agent</button>
         <button class="nav-item" data-view="models"><span class="nav-ico">◉</span> 模型库与云接入</button>
         <button class="nav-item" data-view="compare"><span class="nav-ico">◐</span> 本地 / 云对比</button>
+        <button class="nav-item" data-view="governance"><span class="nav-ico">⛨</span> 审批与决策校准</button>
         <button class="nav-item" data-view="ops"><span class="nav-ico">▤</span> 调度与运维</button>
       </nav>
 
@@ -137,6 +138,11 @@
                 <div class="ctx-title">本地 / 云实时对比</div>
                 <div id="ctx-compare"><div class="empty small">—</div></div>
                 <button class="btn ghost tiny" id="btn-open-compare" style="margin-top:8px">打开对比面板 →</button>
+              </div>
+              <div class="ctx-card">
+                <div class="ctx-title">审批与校准</div>
+                <div id="ctx-governance"><div class="empty small">—</div></div>
+                <button class="btn ghost tiny" id="btn-open-governance" style="margin-top:8px">打开审批面板 →</button>
               </div>
               <div class="ctx-card">
                 <div class="ctx-title">调度压力</div>
@@ -265,6 +271,64 @@
               <thead><tr><th>时间</th><th>策略</th><th>模型</th><th>路径</th><th>fallbackUsed</th><th>输出 token</th><th>吞吐 tok/s</th><th>延迟</th></tr></thead>
               <tbody id="cmp-table"></tbody>
             </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW: governance (approvals + historical decision calibration) -->
+      <section class="view" id="view-governance">
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <h3>人工审批队列</h3>
+              <p class="sub">sideEffects ≠ none 的请求先入队，批准后可凭审批 ID 一次性执行；拒绝或过期不触发任何副作用</p>
+            </div>
+            <div class="row-actions">
+              <button class="btn ghost" id="btn-refresh-approvals">↻ 刷新</button>
+            </div>
+          </div>
+          <div class="stat-strip" id="apr-stats"></div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>ID</th><th>状态</th><th>风险</th><th>副作用</th><th>创建 / 过期</th><th>请求预览</th><th>操作</th></tr></thead>
+              <tbody id="apr-table"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <h3>历史决策权重校准</h3>
+              <p class="sub">按历史运行成功率（贝叶斯平滑）、延迟与推理吞吐给出可解释的打分修正，仅在启用后影响路由</p>
+            </div>
+            <div class="row-actions">
+              <label class="cal-toggle"><input type="checkbox" id="cal-enabled" /> 启用校准</label>
+              <label class="cal-toggle">强度 <input class="input" id="cal-strength" type="number" min="0" max="1" step="0.1" value="0.6" /></label>
+              <label class="cal-toggle">最小样本 <input class="input" id="cal-min-samples" type="number" min="1" step="1" value="2" /></label>
+              <button class="btn primary" id="btn-save-calibration">保存并应用</button>
+            </div>
+          </div>
+          <div class="stat-strip" id="cal-stats"></div>
+          <div class="ops-grid">
+            <div>
+              <h4 class="cal-subhead">Agent 可靠性</h4>
+              <div class="table-wrap">
+                <table>
+                  <thead><tr><th>Agent</th><th>运行</th><th>成功率</th><th>均延迟</th><th>P90</th><th>趋势</th><th>修正</th></tr></thead>
+                  <tbody id="cal-agents"></tbody>
+                </table>
+              </div>
+            </div>
+            <div>
+              <h4 class="cal-subhead">模型吞吐与错误率</h4>
+              <div class="table-wrap">
+                <table>
+                  <thead><tr><th>模型</th><th>样本</th><th>tok/s</th><th>错误率</th><th>均延迟</th><th>修正</th></tr></thead>
+                  <tbody id="cal-models"></tbody>
+                </table>
+              </div>
+            </div>
           </div>
         </div>
       </section>
